@@ -31,12 +31,7 @@ contexts:
 
     deny:
       # All RAIL licenses (use restrictions)
-      - openrail
-      - openrail-m
-      - openrail++
-      - bigscience-bloom-rail-1.0
-      - bigscience-openrail-m
-      - creativeml-openrail-m
+      - "*rail*"
 
       # Meta Llama (user threshold + restrictions)
       - llama-*
@@ -44,13 +39,13 @@ contexts:
       # Google Gemma (restrictions)
       - deepmind-gemma
 
-      # All non-commercial
+      # All Creative Commons non-commercial
       - cc-by-nc-*
 
-      # All no-derivatives
+      # All Creative Commons no-derivatives
       - cc-by-nd-*
 
-      # All ShareAlike (copyleft)
+      # ShareAlike (copyleft)
       - cc-by-sa-*
       - odbl-1.0
       - cdla-sharing-1.0
@@ -65,7 +60,8 @@ contexts:
       - imagenet
       - kaggle-competition
 
-      # All copyleft
+      # Copyleft. Other copyleft licenses, such as EPL-2.0, are not allowed
+      # above either, so they need review.
       - GPL-*
       - AGPL-*
       - LGPL-*
@@ -97,7 +93,8 @@ contexts:
       - cc-by-sa-4.0
 
     deny:
-      # Still deny non-commercial and proprietary
+      # Still deny Creative Commons non-commercial, common proprietary and
+      # research-only terms, and strong copyleft
       - cc-by-nc-*
       - openai-gpt
       - anthropic-claude

@@ -71,6 +71,36 @@ class TestPolicyListingAndRetrieval:
         assert "not found" in response.json()["detail"].lower()
 
 
+class TestPolicyUpdateIsEnforced:
+    """An accepted update must be the policy that scans use."""
+
+    CONTENT = "name: ai-ml-strict\ndisclaimer: d\ncontexts:\n  production:\n    deny: [MIT]\n"
+
+    def _put(self, test_app: TestClient, admin_token: str, content: str):
+        return test_app.put(
+            "/policies/ai-ml-strict",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"content": content, "format": "yaml"},
+        )
+
+    def _deny(self, test_app: TestClient, admin_token: str) -> list[str]:
+        response = test_app.get("/policies/ai-ml-strict", headers={"Authorization": f"Bearer {admin_token}"})
+        assert response.status_code == 200
+        return next(item["deny"] for item in response.json()["contexts"] if item["name"] == "production")
+
+    def test_policy_stored_as_yml_is_updated(self, test_app: TestClient, admin_token: str):
+        """The update went to a second file, ai-ml-strict.yaml, which LCC never read."""
+        assert self._put(test_app, admin_token, self.CONTENT).status_code == 200
+        assert self._deny(test_app, admin_token) == ["MIT"]
+
+    def test_invalid_update_keeps_the_old_policy(self, test_app: TestClient, admin_token: str):
+        before = self._deny(test_app, admin_token)
+        repeated = self.CONTENT + "    deny: [ISC]\n"
+        for content in (repeated, self.CONTENT.replace("deny", "denies")):
+            assert self._put(test_app, admin_token, content).status_code == 400
+        assert self._deny(test_app, admin_token) == before
+
+
 class TestPolicyCreation:
     """Test policy creation operations."""
 

@@ -16,14 +16,12 @@
 
 from __future__ import annotations
 
-import json
 import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Optional
 
-import yaml
 from arq import create_pool
 from arq.connections import ArqRedis
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -541,10 +539,7 @@ def create_app(config_path: Path | None = None) -> FastAPI:
         current_user: User = Depends(require_role(UserRole.ADMIN))
     ) -> PolicySummaryDTO:
         try:
-            if payload.format.lower() == "json":
-                policy_data = json.loads(payload.content)
-            else:
-                policy_data = yaml.safe_load(payload.content)
+            policy_data = manager.parse_policy(payload.content, as_json=payload.format.lower() == "json")
 
             if policy_data.get("name") != payload.name:
                 raise HTTPException(status_code=400, detail="Policy name mismatch")
@@ -553,9 +548,7 @@ def create_app(config_path: Path | None = None) -> FastAPI:
             if payload.name in existing_policies:
                 raise HTTPException(status_code=409, detail="Policy already exists")
 
-            manager.validate_policy(policy_data)
-            policy_path = manager.policy_dir / f"{payload.name}.yaml"
-            policy_path.write_text(yaml.dump(policy_data, sort_keys=False))
+            manager.save_policy(payload.name, policy_data)
 
             policy = manager.load_policy(payload.name)
             return PolicySummaryDTO(
@@ -583,14 +576,9 @@ def create_app(config_path: Path | None = None) -> FastAPI:
             if policy_name not in existing_policies:
                 raise HTTPException(status_code=404, detail="Policy not found")
 
-            if payload.format.lower() == "json":
-                policy_data = json.loads(payload.content)
-            else:
-                policy_data = yaml.safe_load(payload.content)
+            policy_data = manager.parse_policy(payload.content, as_json=payload.format.lower() == "json")
 
-            manager.validate_policy(policy_data)
-            policy_path = manager.policy_dir / f"{policy_name}.yaml"
-            policy_path.write_text(yaml.dump(policy_data, sort_keys=False))
+            manager.save_policy(policy_name, policy_data)
 
             policy = manager.load_policy(policy_name)
             return PolicySummaryDTO(

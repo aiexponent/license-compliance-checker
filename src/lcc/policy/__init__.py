@@ -21,6 +21,7 @@ from .base import (  # noqa: F401
     PolicyError,
     PolicyManager,
     evaluate_policy,
+    is_policy_path,
     resolve_context,
 )
 from .compatibility import (  # noqa: F401
@@ -44,6 +45,7 @@ __all__ = [
     "PolicyManager",
     "PolicyError",
     "evaluate_policy",
+    "is_policy_path",
     "resolve_context",
     "CompatibilityIssue",
     "CompatibilityReport",

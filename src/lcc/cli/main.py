@@ -51,6 +51,7 @@ from lcc.policy import (
     PolicyError,
     PolicyManager,
     evaluate_policy,
+    is_policy_path,
     policy_has_compatibility,
     resolve_context,
     run_compatibility_check,
@@ -584,7 +585,8 @@ def handle_policy_validate(args: argparse.Namespace) -> int:
     console = Console()
     manager, _ = _policy_manager(args)
     try:
-        data = manager.read_policy_file(Path(args.file))
+        path = Path(args.file) if is_policy_path(args.file) else manager.find_policy(args.file)
+        data = manager.read_policy_file(path)
     except PolicyError as exc:
         console.print(f"[red]{exc}[/red]")
         return 1
@@ -629,7 +631,11 @@ def handle_policy_create(args: argparse.Namespace) -> int:
         for error in errors:
             console.print(f"[red]{error}[/red]")
         return 1
-    path = manager.save_policy(args.name, data)
+    try:
+        path = manager.save_policy(args.name, data)
+    except PolicyError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 1
     console.print(f"[green]Policy created at {path}[/green]")
     return 0
 
@@ -1487,7 +1493,7 @@ def _resolve_policy_definition(
 ) -> tuple[dict[str, Any] | None, str | None]:
     if supplied:
         path = Path(supplied)
-        if path.exists():
+        if is_policy_path(supplied) and path.exists():
             return manager.load_policy_file(path), path.stem
         policy = manager.load_policy(supplied)
         return policy.data, policy.name

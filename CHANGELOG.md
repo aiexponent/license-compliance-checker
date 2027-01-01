@@ -15,14 +15,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Nested expressions and operators in lower case are read correctly. `A OR B` picks the best option, and the decision records which one.
 - `UNKNOWN`, `NOASSERTION` and an empty license never pass, even with `allow: ["*"]`. They need review.
 - Different spellings of one license match the same rule: `LicenseRef-` names, `GPL-3.0` and `GPL-3.0-only`, `GPL-3.0+` and `GPL-3.0-or-later`. A rule that denies `AGPL-3.0` also denies `AGPL-3.0-or-later`, unless the policy allows that license by name.
+- GNU license names from PyPI match the rules too: `GPLv3`, `GPLv3+`, `GPL-3`, `GPL 3.0`, `GNU General Public License v3 (GPLv3)` and the older `GPL-3.0-with-GCC-exception`. They gave a pass or a warning when `GPL-3.0` was denied. The same is true for AGPL, LGPL and GFDL.
+- A rule that denies `GPL`, `AGPL` or another family without a version denies every version of it.
+- A rule that names an exception, such as `GPL-2.0-only WITH Classpath-exception-2.0`, matches every spelling of the license.
+- A model or dataset card (`README.md`) in which LCC finds no license title is no longer a second source with an unknown license. A license file that LCC cannot identify still needs review.
+- A file or folder in the current folder can no longer replace a policy of the same name. A plain word after `--policy` is always a policy name. To use a file, write a path or a name that ends in `.yml`, `.yaml` or `.json`.
+- A policy update through the API is now used when the policy is stored as a `.yml` file. An invalid update is refused and the old policy stays.
+- A very long license expression no longer takes many seconds, and a deeply nested one no longer stops the scan. It needs review.
+- LCC works with a read-only policy folder. It uses the bundled copy of a policy that it cannot update.
 - If two sources report different licenses for one component, every license is checked. LCC no longer picks the one that passes.
 
 ### Changed
 - `--context` with a name the policy does not have is an error (exit code `1`). It was ignored.
 - If the active policy cannot be loaded, the scan stops with exit code `1`. It continued without a policy.
-- A policy with unknown keys in a context is rejected. Use the prefix `x-` for your own keys.
+- LCC rejects a policy file with a mistake that would make it ignore a rule. The message names the mistake. `lcc policy validate` shows it too. LCC rejects:
+  - unknown keys, at the top level, in a context and in an override. Use the prefix `x-` for your own keys. Common information keys, such as `author`, `owner` and `tags`, are accepted at the top level.
+  - repeated keys. YAML keeps only the last one.
+  - an entry in `allow`, `deny` or `review` that is not text or holds more than one license, such as `GPL-3.0, AGPL-3.0`.
+  - an entry in `deny` or `review` that holds a versioned license ID and other words, such as `GPL-3.0 - strong copyleft`.
+  - an override with a `decision` other than `pass`, `warning` or `violation`. `allow`, `review` and `deny` mean the same.
+  - a context without any rules.
+- If a policy has no `allow` list, a license name that LCC does not know gives a warning. It gave a pass. Examples are `UNLICENSED` and `LicenseRef-Commercial`.
+- Two policy files with the same name, such as `team.yml` and `team.yaml`, are an error. LCC used the `.yml` file without a message.
+- `lcc policy validate` accepts a policy name as well as a file path.
 - `lcc policy delete` does not delete the active policy.
-- `ai-ml-strict` denies whole families, as its comments say: every Llama, CC BY-NC, CC BY-ND, CC BY-SA, GPL, AGPL, LGPL, MPL and SSPL version. `ai-ml-permissive` denies every CC BY-NC, CC BY-ND and AGPL version and `GPL-3.0-or-later`. The `saas` context of `permissive` denies `GPL-3.0-or-later`.
+- `ai-ml-strict` denies whole families, as its comments say: every RAIL, Llama, CC BY-NC, CC BY-ND, CC BY-SA, GPL, AGPL, LGPL, MPL and SSPL version. `ai-ml-permissive` denies every CC BY-NC, CC BY-ND and AGPL version and `GPL-3.0-or-later`. The `saas` context of `permissive` denies `GPL-3.0-or-later`.
 - Copies of the bundled policies in `~/.lcc/policies` are updated if you did not edit them. Edited copies are kept.
 
 ### Added

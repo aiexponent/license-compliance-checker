@@ -19,7 +19,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, field
 from importlib import resources as importlib_resources
@@ -37,11 +36,17 @@ from lcc.policy.expression import (
     Expression,
     ExpressionError,
     License,
+    clean_text,
     first_match,
+    gnu_names,
     is_known_exception,
+    is_known_license,
     is_unresolved,
+    license_inside,
     may_be_compound,
+    names_several,
     parse_expression,
+    split_exception,
     words,
 )
 
@@ -62,6 +67,55 @@ _CONTEXT_KEYS = frozenset(
         "review_reasons",
     }
 )
+# The engine reads the first group. The second group is information for people.
+_TOP_LEVEL_KEYS = frozenset({"name", "disclaimer", "default_context", "contexts", "compatibility"})
+_METADATA_KEYS = frozenset(
+    {
+        "$schema",
+        "approved_by",
+        "approved_date",
+        "author",
+        "authors",
+        "contact",
+        "created",
+        "date",
+        "description",
+        "effective_date",
+        "homepage",
+        "id",
+        "last_updated",
+        "license",
+        "maintainer",
+        "maintainers",
+        "metadata",
+        "notes",
+        "organization",
+        "owner",
+        "owners",
+        "references",
+        "review_date",
+        "reviewed_by",
+        "schema_version",
+        "status",
+        "tags",
+        "team",
+        "title",
+        "updated",
+        "url",
+        "version",
+    }
+)
+_OVERRIDE_KEYS = frozenset({"decision", "explanation", "license", "reason"})
+# What an override may decide, with the list names as other words for it.
+_DECISIONS = {
+    "pass": "pass",
+    "warning": "warning",
+    "violation": "violation",
+    "allow": "pass",
+    "review": "warning",
+    "deny": "violation",
+}
+_POLICY_SUFFIXES = (".yml", ".yaml", ".json")
 
 # SHA-256 of bundled policies that a newer release replaced. Policies are copied
 # to the user's folder once, so a corrected policy would never reach people who
@@ -83,6 +137,42 @@ _SUPERSEDED_TEMPLATES = frozenset(
 
 class PolicyError(RuntimeError):
     """Raised for invalid policy operations."""
+
+
+if yaml:
+
+    class _PolicyLoader(yaml.SafeLoader):
+        """Reject repeated keys. YAML keeps only the last one, so a second ``deny`` would drop the first."""
+
+        def compose_mapping_node(self, anchor):  # type: ignore[no-untyped-def]
+            node = super().compose_mapping_node(anchor)
+            seen = set()
+            for key, _ in node.value:
+                if isinstance(key, yaml.ScalarNode):
+                    if (key.tag, key.value) in seen:
+                        raise PolicyError(f"Key '{key.value}' is repeated on line {key.start_mark.line + 1}.")
+                    seen.add((key.tag, key.value))
+            return node
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """The same check for JSON."""
+    data: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in data:
+            raise PolicyError(f"Key '{key}' is repeated.")
+        data[key] = value
+    return data
+
+
+def is_policy_path(supplied: str) -> bool:
+    """True when ``supplied`` is written as a file path, and False when it is a policy name.
+
+    A plain word is always a name. Otherwise a file called ``permissive`` in the
+    scanned project could replace the policy of that name.
+    """
+    separators = [separator for separator in (os.sep, os.altsep) if separator]
+    return supplied.lower().endswith(_POLICY_SUFFIXES) or any(separator in supplied for separator in separators)
 
 
 @dataclass
@@ -131,6 +221,8 @@ class PolicyManager:
         base_dir = Path(os.getenv("LCC_POLICY_DIR", Path.home() / ".lcc" / "policies"))
         base_dir.mkdir(parents=True, exist_ok=True)
         self.policy_dir = base_dir
+        # Bundled policies that could not be written to the folder, for example because it is read-only.
+        self._unwritten: dict[Path, str] = {}
         self._seed_templates()
         template_output = getattr(config, "template_dir", None)
         if template_output:
@@ -139,17 +231,14 @@ class PolicyManager:
     def _seed_templates(self) -> None:
         """Populate the policy directory with bundled templates."""
 
-        def _copy_payload(name: str, payload: str) -> None:
-            destination = self.policy_dir / name
-            if not destination.exists() or _is_superseded_template(destination):
-                destination.write_text(payload, encoding="utf-8")
-
         # Bundled resources inside the package
         try:
             package_root = importlib_resources.files("lcc.data.policies")
             for resource in package_root.iterdir():
                 if resource.is_file() and resource.name.endswith((".yml", ".yaml")):
-                    _copy_payload(resource.name, resource.read_text(encoding="utf-8"))
+                    destination = self.policy_dir / resource.name
+                    if not self._files_named(destination.stem) or _is_superseded_template(destination):
+                        self._seed(destination, resource.read_text(encoding="utf-8"))
         except (ModuleNotFoundError, FileNotFoundError):  # pragma: no cover - defensive
             pass
 
@@ -164,23 +253,35 @@ class PolicyManager:
                 continue
             for pattern in ("*.yml", "*.yaml"):
                 for template in directory.glob(pattern):
-                    destination = self.policy_dir / template.name
-                    if not destination.exists():
-                        shutil.copy(template, destination)
+                    if not self._files_named(template.stem):
+                        self._seed(self.policy_dir / template.name, template.read_text(encoding="utf-8"))
+
+    def _seed(self, destination: Path, content: str) -> None:
+        try:
+            destination.write_text(content, encoding="utf-8")
+        except OSError:
+            self._unwritten[destination] = content
 
     def list_policies(self) -> list[str]:
         return sorted({policy_path.stem for policy_path in self._iter_policy_files()})
 
     def load_policy(self, name: str) -> Policy:
-        path = self._policy_path(name)
-        if not path.exists():
-            raise PolicyError(f"Policy '{name}' not found")
+        path = self.find_policy(name)
         data = self._read_policy(path)
         errors = self.validate_policy(data)
         if errors:
             joined = "\n".join(errors)
             raise PolicyError(f"Policy '{name}' is invalid:\n{joined}")
         return Policy(name=name, data=_with_canonical_keys(data), path=path)
+
+    def find_policy(self, name: str) -> Path:
+        """Return the file that holds the named policy."""
+        if not self._files_named(name):
+            raise PolicyError(
+                f"Policy '{name}' not found. 'lcc policy list' shows the names. To use a file, "
+                "run 'lcc policy import FILE', or give 'lcc scan' its path, for example './my-policy.yml'."
+            )
+        return self._policy_path(name)
 
     def load_policy_file(self, path: Path) -> dict[str, object]:
         """Read a policy that is not in the policy folder, with the same checks as ``load_policy``."""
@@ -218,7 +319,7 @@ class PolicyManager:
             raise PolicyError(f"Imported policy invalid: {', '.join(errors)}")
         name = data.get("name") or source.stem
         dest = self._policy_path(str(name))
-        shutil.copy(source, dest)
+        dest.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
         return dest
 
     def read_policy_file(self, path: Path) -> dict[str, object]:
@@ -230,7 +331,7 @@ class PolicyManager:
         policy = self.load_policy(name)
         if destination.is_dir():
             destination = destination / policy.path.name
-        shutil.copy(policy.path, destination)
+        destination.write_text(self._read_text(policy.path), encoding="utf-8")
         return destination
 
     def validate_policy(self, data: dict[str, object]) -> list[str]:
@@ -257,9 +358,19 @@ class PolicyManager:
                             f"Known keys: {', '.join(sorted(_CONTEXT_KEYS))}. Start your own keys with 'x-'."
                         )
                 for key in (*_LIST_KEYS, *_LIST_KEY_ALIASES):
-                    value = context_data.get(key, [])
-                    if value and not isinstance(value, list):
+                    value = context_data.get(key)
+                    if value is not None and not isinstance(value, list):
                         errors.append(f"Context '{context_name}' key '{key}' must be a list when present.")
+                        continue
+                    for item in value or []:
+                        problem = _list_item_problem(item, _LIST_KEY_ALIASES.get(key, key))
+                        if problem:
+                            errors.append(f"Context '{context_name}' key '{key}' has the item {item!r}. {problem}")
+                if not any(context_data.get(key) for key in (*_LIST_KEYS, *_LIST_KEY_ALIASES, "overrides")):
+                    errors.append(
+                        f"Context '{context_name}' has no rules, so it would deny nothing. Add a 'deny' or 'allow' "
+                        "list. To accept every license on purpose, write allow: ['*']."
+                    )
                 for reason_key in ("deny_reasons", "review_reasons"):
                     reasons = context_data.get(reason_key, {})
                     if reasons and not isinstance(reasons, dict):
@@ -267,6 +378,11 @@ class PolicyManager:
                 overrides = context_data.get("overrides", {})
                 if overrides and not isinstance(overrides, dict):
                     errors.append(f"Context '{context_name}' overrides must be a mapping.")
+                elif overrides:
+                    for component, entry in overrides.items():
+                        problem = _override_problem(entry)
+                        if problem:
+                            errors.append(f"Context '{context_name}' override for '{component}' {problem}")
                 preference = context_data.get("dual_license_preference", "most_permissive")
                 if preference not in {"most_permissive", "avoid_copyleft", "prefer_order"}:
                     errors.append(
@@ -283,11 +399,16 @@ class PolicyManager:
                             "'prefer_order' preference."
                         )
             default_context = data.get("default_context")
-            if default_context and default_context not in contexts:
+            if default_context is not None and default_context not in list(contexts):
                 errors.append(f"default_context '{default_context}' is not defined under 'contexts'.")
-        for key in (*_LIST_KEYS, *_LIST_KEY_ALIASES):
-            if key in data:
+        for key in data:
+            if key in _CONTEXT_KEYS - _METADATA_KEYS:
                 errors.append(f"'{key}' must be inside a context under 'contexts'. At the top level it has no effect.")
+            elif key not in _TOP_LEVEL_KEYS | _METADATA_KEYS and not str(key).startswith("x-"):
+                errors.append(
+                    f"Unknown key '{key}' at the top level, which would be ignored. "
+                    f"LCC reads: {', '.join(sorted(_TOP_LEVEL_KEYS))}. Start your own keys with 'x-'."
+                )
         return errors
 
     def active_policy(self) -> str | None:
@@ -319,31 +440,49 @@ class PolicyManager:
     # Internal helpers
     # ----------------------------
 
+    def _files_named(self, name: str) -> list[Path]:
+        candidates = [self.policy_dir / f"{name}{suffix}" for suffix in _POLICY_SUFFIXES]
+        return [path for path in candidates if path.exists() or path in self._unwritten]
+
     def _policy_path(self, name: str) -> Path:
-        for suffix in (".yml", ".yaml", ".json"):
-            candidate = self.policy_dir / f"{name}{suffix}"
-            if candidate.exists():
-                return candidate
-        return self.policy_dir / f"{name}.yaml"
+        files = self._files_named(name)
+        if len(files) > 1:
+            raise PolicyError(
+                f"Policy '{name}' exists more than once: {', '.join(map(str, files))}. Keep one and delete the others."
+            )
+        return files[0] if files else self.policy_dir / f"{name}.yaml"
 
     def _iter_policy_files(self) -> Iterable[Path]:
-        for suffix in ("*.yml", "*.yaml", "*.json"):
-            yield from self.policy_dir.glob(suffix)
+        for suffix in _POLICY_SUFFIXES:
+            yield from self.policy_dir.glob(f"*{suffix}")
+        yield from self._unwritten
+
+    def _read_text(self, path: Path) -> str:
+        return self._unwritten[path] if path in self._unwritten else path.read_text(encoding="utf-8")
 
     def _read_policy(self, path: Path) -> dict[str, object]:
-        content = path.read_text(encoding="utf-8")
         try:
-            if path.suffix in {".yml", ".yaml"} and yaml:
-                return yaml.safe_load(content) or {}
-            return json.loads(content)
-        except Exception as exc:  # yaml.YAMLError or ValueError; yaml is an optional import
+            return self.parse_policy(self._read_text(path), as_json=path.suffix.lower() not in {".yml", ".yaml"})
+        except (OSError, UnicodeDecodeError, PolicyError) as exc:
             raise PolicyError(f"Policy file '{path}' could not be read: {exc}") from exc
+
+    def parse_policy(self, content: str, *, as_json: bool = False) -> dict[str, object]:
+        """Parse policy text. It is not validated yet."""
+        try:
+            if yaml and not as_json:
+                return yaml.load(content, Loader=_PolicyLoader) or {}  # noqa: S506 - a SafeLoader
+            return json.loads(content, object_pairs_hook=_unique_keys)
+        except PolicyError:
+            raise
+        except Exception as exc:  # yaml.YAMLError or ValueError; yaml is an optional import
+            raise PolicyError(str(exc)) from exc
 
     def _write_policy(self, path: Path, data: dict[str, object]) -> None:
         if path.suffix in {".yml", ".yaml"} and yaml:
             path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
         else:
             path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        self._unwritten.pop(path, None)
 
 
 def resolve_context(policy: dict[str, Any], context: str | None) -> str:
@@ -396,25 +535,34 @@ def evaluate_policy(
     overrides = context_data.get("overrides", {}) if isinstance(context_data, dict) else {}
     if isinstance(overrides, dict) and component_name and component_name in overrides:
         override_entry = overrides[component_name]
+        problem = _override_problem(override_entry)
+        if not isinstance(override_entry, dict):
+            override_entry = {}
+        reasons = [override_entry.get("reason", "Component-level override applied.")]
+        if problem:
+            reasons.append(f"The override {problem}")
         return PolicyDecision(
-            status=str(override_entry.get("decision", "warning")),
+            # An override that LCC cannot read must not let a license through.
+            status="violation" if problem else _DECISIONS[override_entry.get("decision", "warning")],
             context=context_name,
             chosen_license=override_entry.get("license"),
-            reasons=[override_entry.get("reason", "Component-level override applied.")],
+            reasons=reasons,
             disclaimer=str(policy.get("disclaimer")) if policy.get("disclaimer") is not None else None,
             explanation=override_entry.get("explanation"),
             override="component",
         )
 
     rules = _Rules.from_context(context_data)
-    expressions = list(dict.fromkeys(item.strip() for item in licenses if item and item.strip())) or ["UNKNOWN"]
+    expressions = list(dict.fromkeys(clean_text(item) for item in licenses if item and item.strip())) or ["UNKNOWN"]
     verdicts = [_judge(expression, rules) for expression in expressions]
 
     severity = max(verdict.severity for verdict in verdicts)
     status = {"deny": "violation", "review": "warning"}.get(severity.disposition, "pass")
-    alternatives: list[PolicyAlternative] = []
-    for verdict in verdicts:
-        alternatives.extend(item for item in verdict.alternatives if item not in alternatives)
+    alternatives = list(
+        {
+            (item.license, item.disposition, item.reason): item for verdict in verdicts for item in verdict.alternatives
+        }.values()
+    )
     reasons = list(dict.fromkeys(reason for verdict in verdicts for reason in verdict.reasons))
     if status == "pass":
         reasons.append("All discovered licenses are permitted.")
@@ -449,6 +597,45 @@ def _ensure_mapping(value: object) -> dict[str, str]:
     if isinstance(value, dict):
         return {str(key): str(val) for key, val in value.items()}
     return {}
+
+
+def _list_item_problem(item: object, key: str) -> str | None:
+    """Say what is wrong with an entry of ``allow``, ``deny`` or ``review``. Such an entry would match nothing."""
+    if not isinstance(item, str) or not item.strip():
+        return (
+            "Each item must be the name of one license as text, for example '- GPL-3.0'. "
+            "Write a reason under 'deny_reasons' or 'review_reasons'."
+        )
+    text = clean_text(item)
+    if names_several(text):
+        return "It holds more than one license. Write each license as its own item."
+    license_, exception = split_exception(text)
+    if exception and (" " in exception or names_several(license_)):
+        return "It must name one license and one exception, for example 'GPL-2.0-only WITH Classpath-exception-2.0'."
+    if key == "allow":
+        return None
+    if is_known_exception(text):
+        return f"It is an exception, not a license. Name the license too, for example 'GPL-2.0-only WITH {text}'."
+    named = license_inside(text)
+    if named:
+        return (
+            f"It would not match '{named}', because of the other words. Write only '{named}', "
+            "and put the reason under 'deny_reasons' or 'review_reasons'."
+        )
+    return None
+
+
+def _override_problem(entry: object) -> str | None:
+    """Say what is wrong with an entry of ``overrides``."""
+    if not isinstance(entry, dict):
+        return "must be a mapping, for example {decision: violation, reason: ...}."
+    unknown = [str(key) for key in entry if key not in _OVERRIDE_KEYS and not str(key).startswith("x-")]
+    if unknown:
+        return f"has an unknown key '{unknown[0]}'. Known keys: {', '.join(sorted(_OVERRIDE_KEYS))}."
+    decision = entry.get("decision", "warning")
+    if not isinstance(decision, str) or decision not in _DECISIONS:
+        return f"has the decision {decision!r}. Use pass, warning or violation (allow, review and deny mean the same)."
+    return None
 
 
 def _is_superseded_template(path: Path) -> bool:
@@ -525,21 +712,29 @@ class _Rules:
         )
 
     def classify(self, name: str) -> _Severity:
-        if first_match(name, self.deny):
+        listed = self.listed(name)
+        if listed:
+            return listed
+        # When an allow list is defined, anything outside it falls back to review.
+        # Without one, a name that LCC does not know can still be a denied license.
+        return _REVIEW if self.allow or not is_known_license(name) else _UNLISTED
+
+    def listed(self, name: str, exception: str | None = None) -> _Severity | None:
+        """What the lists say, or None when no rule names this license."""
+        if first_match(name, self.deny, exception):
             return _DENY
         # The wider match gives way to an allow entry that names this exact license,
         # for example deny GPL-2.0 with allow GPL-2.0-or-later.
         named = [pattern for pattern in self.allow if "*" not in pattern]
-        if first_match(name, self.deny, match_family=True) and not first_match(name, named):
+        if first_match(name, self.deny, exception, match_family=True) and not first_match(name, named, exception):
             return _DENY
         if is_unresolved(name):
             return _REVIEW
-        if first_match(name, self.allow):
+        if first_match(name, self.allow, exception):
             return _ALLOW
-        if first_match(name, self.review, match_family=True):
+        if first_match(name, self.review, exception, match_family=True):
             return _REVIEW
-        # When an allow list is defined, anything outside it falls back to review.
-        return _REVIEW if self.allow else _UNLISTED
+        return None
 
 
 def _judge(text: str, rules: _Rules) -> _Verdict:
@@ -578,22 +773,20 @@ def _judge_expression(expression: Expression, rules: _Rules) -> _Verdict:
 
 def _judge_license(license_: License, rules: _Rules) -> _Verdict:
     name = str(license_)
-    severity = rules.classify(license_.name)
-    if license_.exception:
+    base, exception = split_exception(name)
+    severity = rules.classify(base)
+    if exception:
         # An exception adds to the license it is attached to. A rule that names
         # both parts wins; otherwise the license decides, if the exception is real.
-        if first_match(name, _naming_an_exception(rules.deny)):
-            severity = _DENY
-        elif first_match(name, _naming_an_exception(rules.allow)):
-            severity = _ALLOW
-        elif severity < _REVIEW and not is_known_exception(license_.exception):
-            reason = f"{license_.exception} is not a known SPDX exception. {name} requires manual review."
+        listed = rules.listed(base, exception)
+        if listed in (_DENY, _ALLOW):
+            severity = listed
+        elif listed == _REVIEW:
+            severity = max(severity, _REVIEW)
+        elif severity < _REVIEW and not is_known_exception(exception):
+            reason = f"{exception} is not a known SPDX exception. {name} requires manual review."
             return _Verdict(_REVIEW, name, (PolicyAlternative(name, "review", reason),), (reason,))
-    return _leaf_verdict(name, license_.name, severity, rules)
-
-
-def _naming_an_exception(patterns: list[str]) -> list[str]:
-    return [pattern for pattern in patterns if " with " in pattern.lower()]
+    return _leaf_verdict(name, base, severity, rules)
 
 
 def _judge_free_text(text: str, rules: _Rules) -> _Verdict:
@@ -602,7 +795,8 @@ def _judge_free_text(text: str, rules: _Rules) -> _Verdict:
     It can be denied for any license it seems to name. It is only allowed by a
     pattern that matches the whole text, and only when it names a single license.
     """
-    denied = next((word for word in words(text) if first_match(word, rules.deny, match_family=True)), None)
+    named = [*words(text), *sorted(gnu_names(text))]
+    denied = next((name for name in named if rules.listed(name) == _DENY), None)
     if denied:
         return _leaf_verdict(text, denied, _DENY, rules)
     severity = rules.classify(text)

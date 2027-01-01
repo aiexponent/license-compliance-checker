@@ -5,7 +5,7 @@ version: "1.1.0"
 contexts:
   research:
     allow:
-      # All traditional open source
+      # Common open source licenses
       - MIT
       - Apache-2.0
       - BSD-2-Clause
@@ -17,7 +17,8 @@ contexts:
       - LGPL-2.1
       - LGPL-3.0
 
-      # All AI model licenses (research use is typically allowed)
+      # Common AI model licenses (research use is typically allowed).
+      # A license that is not listed needs review.
       - openrail
       - openrail-m
       - openrail++
@@ -32,7 +33,7 @@ contexts:
       - mit-ai
       - mistral-ai
 
-      # All permissive and non-commercial dataset licenses
+      # Common permissive and non-commercial dataset licenses
       - cc0-1.0
       - cc-by-4.0
       - cc-by-3.0
@@ -114,7 +115,7 @@ contexts:
 
   teaching:
     allow:
-      # All non-commercial uses
+      # Common licenses that allow teaching
       - MIT
       - Apache-2.0
       - BSD-2-Clause
