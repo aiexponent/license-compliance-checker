@@ -315,6 +315,20 @@ def test_unknown_name_is_a_warning_when_there_is_only_a_deny_list(project, name)
     assert project.scan("p.yml") == (0, "warning")
 
 
+@pytest.mark.parametrize(
+    ("text", "denied"),
+    [
+        ("GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n", "GPL-3.0"),
+        ("Creative Commons Attribution-NonCommercial 4.0 International\n", "CC-BY-NC-4.0"),
+        ("SPDX-License-Identifier: SSPL\n", "SSPL-1.0"),
+    ],
+)
+def test_name_without_a_version_is_a_warning_when_a_version_is_denied(project, text, denied):
+    project.write("LICENSE", text)
+    project.write("p.yml", rules(f"allow: ['*']\ndeny: [{denied}]"))
+    assert project.scan("p.yml") == (0, "warning")
+
+
 @pytest.mark.parametrize("name", ["MIT", "Zlib", "GPLv2", "GPL-2.0+", "LicenseRef-llama-3.1", "MIT AND Zlib"])
 def test_known_name_still_passes_when_there_is_only_a_deny_list(project, name):
     project.license(name)

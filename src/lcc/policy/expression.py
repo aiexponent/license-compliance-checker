@@ -311,6 +311,13 @@ def matches(name: str, pattern: str, exception: str | None = None, *, match_fami
     return gnu is not None and gnu.group(3) is None and f"{folded_pattern}-or-later" in spellings
 
 
+def may_be_one_of(name: str, patterns: Iterable[str]) -> bool:
+    """True when ``name`` is too short to tell, such as ``GPL`` next to the pattern ``GPL-3.0``."""
+    if is_known_license(name):
+        return False
+    return any(_fold_pattern(pattern).startswith(f"{spelling}-") for pattern in patterns for spelling in _spellings(name))
+
+
 def first_match(
     name: str, patterns: Iterable[str], exception: str | None = None, *, match_family: bool = False
 ) -> str | None:

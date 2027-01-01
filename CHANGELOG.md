@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `UNKNOWN`, `NOASSERTION` and an empty license never pass, even with `allow: ["*"]`. They need review.
 - Different spellings of one license match the same rule: `LicenseRef-` names, `GPL-3.0` and `GPL-3.0-only`, `GPL-3.0+` and `GPL-3.0-or-later`. A rule that denies `AGPL-3.0` also denies `AGPL-3.0-or-later`, unless the policy allows that license by name.
 - GNU license names from PyPI match the rules too: `GPLv3`, `GPLv3+`, `GPL-3`, `GPL 3.0`, `GNU General Public License v3 (GPLv3)` and the older `GPL-3.0-with-GCC-exception`. They gave a pass or a warning when `GPL-3.0` was denied. The same is true for AGPL, LGPL and GFDL.
+- A name without a version, such as `GPL`, needs review when the policy denies a version of it, such as `GPL-3.0`. It passed with `allow: ["*"]`.
 - A rule that denies `GPL`, `AGPL` or another family without a version denies every version of it.
 - A rule that names an exception, such as `GPL-2.0-only WITH Classpath-exception-2.0`, matches every spelling of the license.
 - A model or dataset card (`README.md`) in which LCC finds no license title is no longer a second source with an unknown license. A license file that LCC cannot identify still needs review.

@@ -44,6 +44,7 @@ from lcc.policy.expression import (
     is_unresolved,
     license_inside,
     may_be_compound,
+    may_be_one_of,
     names_several,
     parse_expression,
     split_exception,
@@ -728,7 +729,7 @@ class _Rules:
         named = [pattern for pattern in self.allow if "*" not in pattern]
         if first_match(name, self.deny, exception, match_family=True) and not first_match(name, named, exception):
             return _DENY
-        if is_unresolved(name):
+        if is_unresolved(name) or (may_be_one_of(name, self.deny) and not first_match(name, named, exception)):
             return _REVIEW
         if first_match(name, self.allow, exception):
             return _ALLOW
