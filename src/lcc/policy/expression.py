@@ -33,6 +33,15 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 
+from lcc.policy.names import (
+    GNU_FAMILIES,
+    NOT_EXCEPTIONS,
+    known_families,
+    known_licenses,
+    name_in_text,
+    standard_name,
+)
+
 # Values that say "no license was identified". They are never a license.
 UNRESOLVED_LICENSES = frozenset({"", "unknown", "noassertion", "none"})
 
@@ -43,6 +52,8 @@ _ALIAS_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"odbl", "odbl-1.0"}),
     frozenset({"odc-by", "odc-by-1.0"}),
     frozenset({"pddl", "pddl-1.0"}),
+    # The Python Software Foundation License is in both SPDX families.
+    frozenset({"psf", "python"}),
 )
 
 _LLAMA = re.compile(r"^llama[- ]?(\d.*)$")
@@ -50,10 +61,10 @@ _LLAMA = re.compile(r"^llama[- ]?(\d.*)$")
 # License v3 or later". PyPI passes on all of these.
 _GNU_TEXT = re.compile(
     r"""
-    (?<![a-z0-9])
+    (?<![a-z0-9]) (?<!nethack\ )
     (?:gnu[\s_-]+)?
     (?:(?P<kind>affero|lesser|library(?:\s+or\s+lesser)?)\s+)?
-    (?:general\s+public\s+licen[cs]e|(?P<short>[al]?gpl)(?![a-uw-z])|(?P<fdl>free\s+documentation\s+licen[cs]e|g?fdl(?![a-uw-z])))
+    (?:(?:general|(?<=gnu\ )|(?<=affero\ )|(?<=lesser\ )|(?<=library\ ))\s*public\s+licen[cs]e|(?P<short>[al]?gpl)(?![a-uw-z])|(?P<fdl>free\s+documentation\s+licen[cs]e|g?fdl(?![a-uw-z])))
     (?:\s+licen[cs]e)?
     (?:
         [\s,(_-]* (?P<least>>=\s*)? (?:version|ver|v)?\.?\s*
@@ -86,14 +97,25 @@ _OLD_EXCEPTION_NAMES = {
     ("gpl-3.0", "autoconf-exception"): "Autoconf-exception-3.0",
     ("gpl-3.0", "gcc-exception"): "GCC-exception-3.1",
 }
+# IDs without a version that a sentence can name.
+_SHORT_IDS = frozenset({"MIT", "ISC", "SSPL", "Unlicense", "WTFPL", "Zlib", *(name.upper() for name in GNU_FAMILIES)})
 _REFERENCE_PREFIX = re.compile(r"^(?:documentref-[a-z0-9.\-]+:)?licenseref-")
 
 _TOKEN = re.compile(r"\s*([()]|[A-Za-z0-9.\-+:_]+)")
 _OPERATORS = frozenset({"and", "or", "with"})
 # Signs that free text may name more than one license.
 _COMPOUND_TEXT = re.compile(r"\b(?:and|or|with)\b|[(),;/&|]", re.IGNORECASE)
-# Signs that it does, apart from a comma before a version ("Apache License, Version 2.0").
-_LIST_TEXT = re.compile(r"\b(?:AND|OR)\b|;|,(?!\s*(?:[Vv](?:er(?:sion)?)?\b\.?)?\s*\d+(?:\.\d+)*\b)")
+_SEPARATOR = re.compile(r"\s*(?:[,;|&/]|\b(?:and|or)\b)\s*", re.IGNORECASE)
+# "MIT (GPL compatible)" and "compatible with GPL-3.0" do not say that the license is the GPL.
+_COMPATIBLE = re.compile(
+    r"""
+    (?:(?:gnu\s+)?(?:(?:affero|lesser)\s+)?general\s+public\s+licen[cs]e|(?<![\w.+-])[\w.+-]+)
+    (?:\s+v?\d[\d.]*\+?)? [\s-]+ compatible\b (?!\s+with)
+    |\bcompatible\s+with\s+(?:the\s+)?(?:gnu\s+)?(?:(?:affero|lesser)\s+)?
+    (?:general\s+public\s+licen[cs]e|[\w.+-]+)(?:\s+v?\d[\d.]*\+?)?
+    """,
+    re.VERBOSE | re.IGNORECASE,
+)
 # Real expressions have a few levels. Python stops at about 1,000 nested calls.
 _MAX_DEPTH = 50
 _HYPHENS = dict.fromkeys(map(ord, "\u2010\u2011\u2012\u2013\u2014\u2015\u2212"), "-") | {0x00AD: None, 0x200B: None}
@@ -219,7 +241,7 @@ def gnu_names(text: str) -> set[str]:
         if version is None:
             names.add(family)
             continue
-        version = version if "." in version else f"{version}.0"
+        version = re.sub(r"^(\d+\.\d+)(?:\.0)+$", r"\1", version if "." in version else f"{version}.0")
         suffix = "-or-later" if match["later"] or match["least"] else "-only" if match[0].endswith("only") else ""
         names.add(f"{family}-{version}{suffix}")
     # "GNU General Public License (GPLv3)" names one license.
@@ -245,14 +267,19 @@ def split_exception(text: str) -> tuple[str, str | None]:
     return name, _OLD_EXCEPTION_NAMES.get((version, exception.lower()), exception)
 
 
+def _plain_name(folded: str) -> str:
+    """The SPDX ID or family for a name as people write it. Other text stays as it is."""
+    return _gnu_name(folded) or (folded if folded in known_licenses() else standard_name(folded)) or folded
+
+
 @lru_cache(maxsize=4096)
 def _spellings(name: str) -> frozenset[str]:
     """Every spelling of ``name`` that means exactly the same license."""
     folded = _fold(name)
-    plain = _gnu_name(folded) or folded
+    plain = _plain_name(folded)
     spellings = {folded, plain}
     for group in _ALIAS_GROUPS:
-        if folded in group:
+        if plain in group:
             spellings |= group
     llama = _LLAMA.match(folded)
     if llama:
@@ -270,7 +297,7 @@ def _spellings(name: str) -> frozenset[str]:
 @lru_cache(maxsize=4096)
 def _fold_pattern(pattern: str) -> str:
     folded = _fold(pattern)
-    return _gnu_name(folded) or _GNU_WILDCARD.sub(r"\1-", folded)
+    return _GNU_WILDCARD.sub(r"\1-", folded) if re.search(r"[*?\[]", folded) else _plain_name(folded)
 
 
 def matches(name: str, pattern: str, exception: str | None = None, *, match_family: bool = False) -> bool:
@@ -288,6 +315,8 @@ def matches(name: str, pattern: str, exception: str | None = None, *, match_fami
     * ``AGPL-3.0`` also matches ``AGPL-3.0-or-later``. Someone who denies the
       license without a suffix does not expect the other spelling to get through.
       ``AGPL-3.0-only`` stays exact.
+    * In the same way, a pattern that ends with its version matches the forms of
+      that version: ``GFDL-1.3-no-invariants-only``, ``CC-BY-NC-3.0-DE``.
     * ``CC-BY-NC-4.0`` also matches ``CC BY-NC 4.0``.
     """
     pattern, pattern_exception = split_exception(pattern)
@@ -307,8 +336,9 @@ def matches(name: str, pattern: str, exception: str | None = None, *, match_fami
         return folded_pattern[:-2] in spellings
     if not re.search(r"[\d*?]", folded_pattern) and not is_known_license(folded_pattern):
         return any(re.match(re.escape(folded_pattern) + r"-\d", spelling) for spelling in spellings)
-    gnu = _GNU.match(folded_pattern)
-    return gnu is not None and gnu.group(3) is None and f"{folded_pattern}-or-later" in spellings
+    if not re.search(r"-v?\d+(\.\d+)+$|^gfdl-[\d.]+-(no-)?invariants$", folded_pattern):
+        return False
+    return any(re.match(re.escape(folded_pattern) + r"(?:-(?!compatible)|[a-z]$)", spelling) for spelling in spellings)
 
 
 def may_be_one_of(name: str, patterns: Iterable[str]) -> bool:
@@ -334,26 +364,28 @@ def words(text: str) -> list[str]:
 
 def may_be_compound(text: str) -> bool:
     """True when free text could name more than one license."""
-    if _gnu_name(_fold(text)):
+    if _names_one(text):
         return False
     return _COMPOUND_TEXT.search(text) is not None or sum(map(_looks_like_a_license, _parts(text))) > 1
 
 
 def names_several(text: str) -> bool:
-    """True when ``text`` holds more than one license, such as ``GPL-3.0, AGPL-3.0``."""
-    if _gnu_name(_fold(text)):
+    """True when ``text`` clearly holds more than one license, such as ``GPL-3.0, AGPL-3.0``."""
+    if _names_one(text):
         return False
     try:
         # A wildcard is valid in a policy, but not in an expression.
         return isinstance(parse_expression(re.sub(r"[*?]", "x", text)), Compound)
     except ExpressionError:
         parts = _parts(text)
-        return _LIST_TEXT.search(text) is not None or (len(parts) > 1 and all(map(_looks_like_a_license, parts)))
+        if len(parts) > 1 and all(map(_looks_like_a_license, parts)):
+            return True
+        return sum(_looks_like_a_license(part) or is_known_name(part) for part in _SEPARATOR.split(text) if part) > 1
 
 
 def license_inside(text: str) -> str | None:
     """A license that ``text`` names next to other words, as in ``GPL-3.0 - strong copyleft``."""
-    if _gnu_name(_fold(text)):
+    if _names_one(text):
         return None
     try:
         parse_expression(re.sub(r"[*?]", "x", text))
@@ -361,6 +393,44 @@ def license_inside(text: str) -> str | None:
         versioned = (word for word in words(text) if re.search(r"\d", word) and is_known_license(word))
         return next(versioned, None) or next((name.upper() for name in sorted(gnu_names(text))), None)
     return None
+
+
+def without_compatible(text: str) -> str:
+    """Leave out a license that ``text`` only says it is compatible with."""
+    return _COMPATIBLE.sub(" ", text)
+
+
+def licenses_in(text: str) -> list[tuple[int, int, str]]:
+    """Every license that a sentence names: where it starts, where it ends, and its SPDX ID or family.
+
+    Short IDs that are also normal words, such as ``curl``, do not count.
+    """
+    found = []
+    for match in _GNU_TEXT.finditer(text.lower()):
+        names = gnu_names(match[0])
+        found += [(match.start(), match.end(), name) for name in names]
+    for match in name_in_text().finditer(text):
+        # The match can start with other words, as in "the MIT License".
+        name = standard_name(match[0]) or standard_name(match[0].split(maxsplit=1)[-1])
+        found += [(match.start(), match.end(), name)] if name else []
+    for match in re.finditer(r"[A-Za-z0-9.\-+:_]+", text):
+        word = match[0].rstrip(".:")
+        if word in _SHORT_IDS or (re.search(r"[A-Za-z].*\d", word) and is_known_license(word)):
+            found.append((match.start(), match.end(), _plain_name(_fold(word))))
+    # The longest find wins where two of them overlap.
+    kept: list[tuple[int, int, str]] = []
+    for item in sorted(found, key=lambda item: (item[0], -item[1], "-" not in item[2])):
+        if not kept or item[0] >= kept[-1][1]:
+            kept.append(item)
+        elif item[1] - item[0] > kept[-1][1] - kept[-1][0]:
+            kept[-1] = item
+    return [(start, end, known_licenses().get(name, name)) for start, end, name in kept]
+
+
+def _names_one(text: str) -> bool:
+    """True when the whole ``text`` is the name of one license."""
+    folded = _fold(text)
+    return folded in known_licenses() or _gnu_name(folded) is not None or standard_name(folded) is not None
 
 
 def _parts(text: str) -> list[str]:
@@ -371,28 +441,14 @@ def _looks_like_a_license(word: str) -> bool:
     return is_known_license(word) or re.fullmatch(r"[\w.-]+\*", word) is not None
 
 
-@lru_cache(maxsize=1)
-def _known_licenses() -> frozenset[str]:
-    from license_expression import get_spdx_licensing
-
-    from lcc.ai.dataset_licenses import DATASET_LICENSES
-    from lcc.ai.licenses import AI_LICENSES
-
-    spdx = {
-        name.lower()
-        for key, symbol in get_spdx_licensing().known_symbols.items()
-        if not getattr(symbol, "is_exception", False)
-        for name in (key, *symbol.aliases)
-    }
-    # A bare "GPL" does not say which version, and "other" does not say which license.
-    return frozenset(
-        name for name in spdx | set(AI_LICENSES) | set(DATASET_LICENSES) if not name.startswith("licenseref-")
-    ) - {"gpl", "other"}
+def is_known_name(name: str) -> bool:
+    """True for a known license, and for a name without a version, such as ``GPL`` or ``BSD License``."""
+    return is_known_license(name) or not known_families().isdisjoint(_spellings(name))
 
 
 def is_known_license(name: str) -> bool:
     """True when ``name`` is on the SPDX list or is a name that LCC gives to an AI license."""
-    return not _known_licenses().isdisjoint(_spellings(name))
+    return not known_licenses().keys().isdisjoint(_spellings(name))
 
 
 @lru_cache(maxsize=1)
@@ -403,7 +459,9 @@ def _known_exceptions() -> frozenset[str]:
     return frozenset(
         key.lower()
         for key, symbol in symbols.items()
-        if getattr(symbol, "is_exception", False) and not key.lower().startswith("licenseref-")
+        if getattr(symbol, "is_exception", False)
+        and not key.lower().startswith("licenseref-")
+        and key.lower() not in NOT_EXCEPTIONS
     )
 
 

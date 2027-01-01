@@ -20,7 +20,7 @@ import yaml
 from lcc.cli.main import main
 from lcc.config import LCCConfig
 from lcc.models import Component, ComponentType
-from lcc.policy import PolicyManager, evaluate_policy
+from lcc.policy import PolicyError, PolicyManager, evaluate_policy
 from lcc.resolution.registries import RegistryResolver
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -127,7 +127,7 @@ def test_unchecked_override_is_a_violation(entry):
 # --- List items ------------------------------------------------------------
 
 
-@pytest.mark.parametrize("key", ["allow", "deny", "review", "denied"])
+@pytest.mark.parametrize("key", ["deny", "review", "denied"])
 @pytest.mark.parametrize(
     ("item", "shown"),
     [
@@ -144,7 +144,7 @@ def test_unchecked_override_is_a_violation(entry):
 )
 def test_list_item_that_is_not_one_license_is_rejected(project, capsys, key, item, shown):
     project.license("GPL-3.0-only")
-    project.write("p.yml", rules(f"allow: ['*']\n{key}:\n  - {item}".removeprefix("allow: ['*']\n" if key == "allow" else "")))
+    project.write("p.yml", rules(f"allow: ['*']\n{key}:\n  - {item}"))
     assert main(["policy", "validate", "p.yml"]) == 1
     assert shown in output(capsys)
     assert project.scan("p.yml") == (1, None)
@@ -180,7 +180,168 @@ def test_single_license_names_stay_valid(project, key, item):
     assert main(["policy", "validate", "p.yml"]) == 0
 
 
+@pytest.mark.parametrize("item", ["MIT/X11", "'Acme, Inc. Proprietary'", "GPL-3.0, AGPL-3.0", "MIT OR Apache-2.0", "MIT - ours"])
+def test_any_text_is_accepted_in_allow(project, item):
+    """An allow entry that matches nothing lets nothing through."""
+    project.write("p.yml", rules(f"allow:\n  - MIT\n  - {item}\ndeny: [GPL-3.0]"))
+    project.license("MIT")
+    assert project.scan("p.yml") == (0, "pass")
+    project.license("GPL-3.0-only")
+    assert project.scan("p.yml") == (2, "violation")
+
+
+@pytest.mark.parametrize(
+    ("item", "denied"),
+    [
+        ("GPL-2.0-with-classpath-exception", "GPL-2.0-with-classpath-exception"),
+        ("GPL-2.0-with-GCC-exception", "GPL-2.0-only WITH GCC-exception-2.0"),
+        ("GPL-3.0-with-autoconf-exception", "GPL-3.0-with-autoconf-exception"),
+        ("MPL-2.0-no-copyleft-exception", "MPL-2.0-no-copyleft-exception"),
+        ("eCos-2.0", "eCos-2.0"),
+        ("Acme, Inc. Proprietary", "Acme, Inc. Proprietary"),
+        ("MIT/X11", "MIT"),
+    ],
+)
+def test_denied_item_with_an_unusual_name_works(project, item, denied):
+    project.license(denied)
+    project.write("p.yml", rules(f"allow: ['*']\ndeny: ['{item}']\ndeny_reasons: {{'{item}': no}}"))
+    assert main(["policy", "validate", "p.yml"]) == 0
+    assert project.scan("p.yml") == (2, "violation")
+
+
+# --- Context names ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["2024", "1.0", "1.10", "on", "no", "0x10", "2024-01-01", "null", "production"])
+@pytest.mark.parametrize("default", [True, False])
+def test_context_name_is_read_as_it_is_written(project, name, default):
+    project.license("SSPL-1.0")
+    first = f"default_context: {name}\n" if default and name != "null" else ""
+    project.write("p.yml", f"{HEAD}{first}contexts:\n  {name}:\n    deny: [SSPL-1.0]\n  other: {{allow: ['*']}}\n")
+    assert main(["policy", "validate", "p.yml"]) == 0
+    assert project.scan("p.yml") == (2, "violation")
+    assert project.scan("p.yml", "--context", name) == (2, "violation")
+    assert project.scan("p.yml", "--context", "other") == (0, "pass")
+    assert main(["policy", "import", "p.yml"]) == 0
+    assert project.scan("t", "--context", name) == (2, "violation")
+
+
+def test_context_names_from_an_anchor_and_in_one_line(project):
+    project.license("SSPL-1.0")
+    base = "x-base: &base {2023: {deny: [SSPL-1.0]}}\n"
+    project.write("p.yml", f"{HEAD}{base}contexts:\n  <<: *base\n  on: {{allow: ['*']}}\n")
+    assert project.scan("p.yml", "--context", "2023") == (2, "violation")
+    assert project.scan("p.yml", "--context", "on") == (0, "pass")
+
+
+@pytest.mark.parametrize("second", ["'2024'", '"2024"', "2024"])
+def test_two_contexts_with_the_same_name_are_an_error(project, capsys, second):
+    project.license("SSPL-1.0")
+    project.write("p.yml", f"{HEAD}contexts:\n  2024: {{deny: [SSPL-1.0]}}\n  {second}: {{allow: ['*']}}\n")
+    assert main(["policy", "validate", "p.yml"]) == 1
+    assert "'2024' is repeated" in output(capsys)
+    assert project.scan("p.yml") == (1, None)
+
+
+@pytest.mark.parametrize("name", [2024, 1.0, True, "c"])
+@pytest.mark.parametrize("use_name", [False, True])
+def test_direct_evaluation_reads_the_rules_of_any_context(name, use_name):
+    policy = {"contexts": {name: {"deny": ["SSPL-1.0"]}}}
+    assert evaluate_policy(policy, ["SSPL-1.0"], context=str(name) if use_name else None).status == "violation"
+
+
+@pytest.mark.parametrize(
+    "contexts", [None, {}, ["c"], {"c": None}, {"c": {}}, {1: {"deny": ["MIT"]}, "1": {"allow": ["*"]}}]
+)
+def test_direct_evaluation_without_rules_does_not_pass(contexts):
+    with pytest.raises(PolicyError):
+        evaluate_policy({"contexts": contexts}, ["SSPL-1.0"])
+
+
 # --- Keys ------------------------------------------------------------------
+
+
+INFORMATION = [
+    "owner: a", "notes: b", "description: c", "approved_by: d", "created_by: e", "updated_at: 2026-01-01",
+    "date: 2026-01-01", "ticket: f", "changelog: [g]", "type: huggingface",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("place", ["top", "context", "override"])
+def test_information_keys_are_accepted(project, place):
+    project.license("SSPL-1.0")
+    lines = {
+        "top": ["deny: [SSPL-1.0]"],
+        "context": ["deny: [SSPL-1.0]", *INFORMATION],
+        "override": ["allow: ['*']", "overrides:", "  LICENSE:", "    decision: violation", *(f"    {line}" for line in INFORMATION)],
+    }[place]
+    extra = [line for line in INFORMATION if place == "top"]
+    project.write("p.yml", "".join(f"{line}\n" for line in extra) + rules("\n".join(lines)))
+    assert main(["policy", "validate", "p.yml"]) == 0
+    assert project.scan("p.yml") == (2, "violation")
+
+
+@pytest.mark.parametrize(
+    "key", ["expires", "expiry", "expires_at", "expiration_date", "valid_until", "until", "end_date", "effective_date"]
+)
+def test_override_with_a_date_limit_is_rejected(project, capsys, key):
+    project.license("SSPL-1.0")
+    project.write("p.yml", rules(f"deny: [SSPL-1.0]\noverrides:\n  LICENSE: {{decision: pass, {key}: 2020-01-01}}"))
+    assert main(["policy", "validate", "p.yml"]) == 1
+    assert "does not start or end an override by date" in output(capsys)
+    assert project.scan("p.yml") == (1, None)
+
+
+def test_status_is_not_a_decision(project):
+    project.license("SSPL-1.0")
+    project.write("p.yml", rules("deny: [SSPL-1.0]\noverrides:\n  LICENSE: {status: violation}"))
+    assert project.scan("p.yml") == (1, None)
+
+
+def test_empty_context_is_an_error_only_when_it_is_used(project, capsys):
+    project.license("SSPL-1.0")
+    project.write("p.yml", rules("deny: [SSPL-1.0]") + "  later: {allow: [], deny: []}\n")
+    assert main(["policy", "validate", "p.yml"]) == 0
+    assert "Context 'later' has no rules" in output(capsys)
+    assert project.scan("p.yml") == (2, "violation")
+    assert project.scan("p.yml", "--context", "later") == (1, None)
+
+
+def merged(first: str, second: str, lines: str) -> str:
+    return f"{HEAD}x-a: &a {first}\nx-b: &b {second}\ncontexts:\n  c:\n{lines}"
+
+
+def test_two_merge_lines_are_an_error(project, capsys):
+    """PyYAML reads only the last one, so the deny list of the first one would be lost."""
+    project.license("SSPL-1.0")
+    project.write("p.yml", merged("{deny: [SSPL-1.0]}", "{review: [MIT]}", "    <<: *a\n    <<: *b\n"))
+    assert project.scan("p.yml") == (1, None)
+    assert "'<<' is repeated" in output(capsys)
+
+
+def test_one_merge_line_with_a_list_reads_all_of_it(project):
+    project.write("p.yml", merged("{deny: [SSPL-1.0]}", "{review: [MIT]}", "    <<: [*a, *b]\n"))
+    for name, expected in {"SSPL-1.0": (2, "violation"), "MIT": (0, "warning")}.items():
+        project.license(name)
+        assert project.scan("p.yml") == expected
+
+
+def test_merging_two_deny_lists_is_an_error(project, capsys):
+    """YAML keeps one of them."""
+    project.license("SSPL-1.0")
+    project.write("p.yml", merged("{deny: [GPL-3.0]}", "{deny: [SSPL-1.0]}", "    <<: [*a, *b]\n"))
+    assert project.scan("p.yml") == (1, None)
+    assert "merges two 'deny' entries" in output(capsys)
+
+
+def test_anchor_holder_at_the_top_level_needs_the_prefix(project, capsys):
+    project.license("SSPL-1.0")
+    text = HEAD + "defaults: &d {deny: [SSPL-1.0]}\ncontexts:\n  c: {<<: *d}\n"
+    project.write("p.yml", text)
+    assert main(["policy", "validate", "p.yml"]) == 1
+    assert "'x-defaults'" in output(capsys)
+    project.write("p.yml", text.replace("defaults", "x-defaults"))
+    assert project.scan("p.yml") == (2, "violation")
 
 
 def test_misspelt_top_level_key_is_rejected(project, capsys):
@@ -316,7 +477,7 @@ def test_names_from_the_pypi_resolver_are_denied(info):
     assert evaluate_policy(policy, [item.license_expression for item in evidence]).status == "violation"
 
 
-@pytest.mark.parametrize("name", ["UNLICENSED", "LicenseRef-Commercial", "GPL", "Made-Up-1.0", "Some License"])
+@pytest.mark.parametrize("name", ["UNLICENSED", "LicenseRef-Commercial", "BSL", "Made-Up-1.0", "Some License"])
 def test_unknown_name_is_a_warning_when_there_is_only_a_deny_list(project, name):
     project.license(name)
     project.write("p.yml", rules("deny: [SSPL-1.0]"))
@@ -337,10 +498,138 @@ def test_name_without_a_version_is_a_warning_when_a_version_is_denied(project, t
     assert project.scan("p.yml") == (0, "warning")
 
 
-@pytest.mark.parametrize("name", ["MIT", "Zlib", "GPLv2", "GPL-2.0+", "LicenseRef-llama-3.1", "MIT AND Zlib"])
+@pytest.mark.parametrize("name", ["MIT", "Zlib", "GPLv2", "GPL-2.0+", "LicenseRef-llama-3.1", "MIT AND Zlib", "GPL"])
 def test_known_name_still_passes_when_there_is_only_a_deny_list(project, name):
     project.license(name)
     project.write("p.yml", rules("deny: [SSPL-1.0]"))
+    assert project.scan("p.yml") == (0, "pass")
+
+
+# --- Other names -----------------------------------------------------------
+
+OTHER_NAMES = {
+    "Mozilla Public License 2.0": "MPL-2.0",
+    "Mozilla Public License 2.0 (MPL 2.0)": "MPL-2.0",
+    "MPLv2": "MPL-2.0",
+    "MPL-2.0.0": "MPL-2.0",
+    "SSPLv1": "SSPL-1.0",
+    "Server Side Public License": "SSPL-1.0",
+    "Server Side Public License, v 1": "SSPL-1.0",
+    "GNU Affero Public License v3": "AGPL-3.0",
+    "GPL-3.0.0": "GPL-3.0",
+    "GNU Public License v3": "GPL-3.0",
+    "Eclipse Public License 2.0 (EPL-2.0)": "EPL-*",
+    "European Union Public Licence 1.2 (EUPL 1.2)": "EUPL-1.2",
+    "Common Development and Distribution License 1.0 (CDDL-1.0)": "CDDL-1.0",
+    "Business Source License 1.1": "BUSL-1.1",
+    "CC BY-NC 4.0": "CC-BY-NC-4.0",
+    "Creative Commons Attribution-NonCommercial 4.0 International": "CC-BY-NC-4.0",
+    "Licensed under the Mozilla Public License, v. 2.0": "MPL-2.0",
+    "Mozilla Public License 1.1 (MPL 1.1)": "Mozilla Public License 1.1",
+    "MPL-1.1": "Mozilla Public License 1.1",
+}
+
+
+@pytest.mark.parametrize(("name", "denied"), OTHER_NAMES.items())
+@pytest.mark.parametrize("allow", ["", "allow: ['*']\n"])
+def test_other_names_are_denied(project, name, denied, allow):
+    project.license(name)
+    project.write("p.yml", rules(f"{allow}deny: [{denied!r}]"))
+    assert project.scan("p.yml") == (2, "violation")
+
+
+@pytest.mark.parametrize(
+    ("name", "denied"),
+    [
+        ("SSPL", "SSPL-1.0"),
+        ("Mozilla Public License", "MPL-2.0"),
+        ("BSD License", "BSD-4-Clause"),
+        ("Python Software Foundation License", "Python-2.0"),
+        ("BSL", "BUSL-1.1"),
+        ("Acme Research License", "SSPL-1.0"),
+        ("LicenseRef-Commercial", "SSPL-1.0"),
+        ("MIT (GPL compatible)", "GPL-*"),
+        ("MIT, compatible with the GPLv3", "GPL-3.0"),
+    ],
+)
+@pytest.mark.parametrize("allow", ["", "allow: ['*']\n"])
+def test_name_that_can_be_the_denied_license_is_a_warning(project, name, denied, allow):
+    project.license(name)
+    project.write("p.yml", rules(f"{allow}deny: [{denied}]"))
+    assert project.scan("p.yml") == (0, "warning")
+
+
+def test_compatible_hides_only_the_license_before_it():
+    policy = {"contexts": {"c": {"allow": ["*"], "deny": ["GPL-*"]}}}
+    assert evaluate_policy(policy, ["GPL-3.0 (MIT compatible)"]).status == "violation"
+    assert evaluate_policy(policy, ["MIT/GPL compatible"]).status == "warning"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "MIT License",
+        "BSD License",
+        "Apache Software License",
+        "ISC License (ISCL)",
+        "Mozilla Public License 2.0 (MPL 2.0)",
+        "Python Software Foundation License",
+        "The Unlicense (Unlicense)",
+        "zlib/libpng License",
+        "GPL",
+    ],
+)
+@pytest.mark.parametrize("allow", ["", "allow: ['*']\n"])
+def test_common_names_are_known(project, name, allow):
+    project.license(name)
+    project.write("p.yml", rules(f"{allow}deny: [SSPL-1.0]"))
+    assert project.scan("p.yml") == (0, "pass")
+
+
+@pytest.mark.parametrize("body", ["allow: ['*', 'Acme-*']\ndeny: [SSPL-1.0]", "allow: ['*']"])
+def test_unknown_name_passes_if_it_is_allowed_by_name_or_nothing_is_denied(project, body):
+    project.license("LicenseRef-Acme-1")
+    project.write("p.yml", rules(body))
+    assert project.scan("p.yml") == (0, "pass")
+
+
+GFDL_FORMS = ["only", "or-later", "no-invariants-only", "no-invariants-or-later", "invariants-only", "invariants-or-later"]
+
+
+@pytest.mark.parametrize(
+    ("name", "denied"),
+    [
+        *((f"GFDL-1.3-{form}", "GFDL-1.3") for form in GFDL_FORMS),
+        ("GFDL-1.3-no-invariants-only", "GFDL-1.3-no-invariants"),
+        ("CC-BY-NC-3.0-DE", "CC-BY-NC-3.0"),
+        ("CC-BY-SA-2.1-JP", "CC-BY-SA-2.1"),
+        ("OFL-1.1-RFN", "OFL-1.1"),
+        ("Artistic-1.0-Perl", "Artistic-1.0"),
+        ("QPL-1.0-INRIA-2004", "QPL-1.0"),
+        ("FSL-1.1-MIT", "FSL-1.1"),
+        ("LPPL-1.3c", "LPPL-1.3"),
+        ("MPL-2.0-no-copyleft-exception", "MPL-2.0"),
+    ],
+)
+@pytest.mark.parametrize("allow", ["", "allow: ['*']\n"])
+def test_denied_version_covers_all_its_forms(project, name, denied, allow):
+    project.license(name)
+    project.write("p.yml", rules(f"{allow}deny: [{denied}]"))
+    assert project.scan("p.yml") == (2, "violation")
+
+
+@pytest.mark.parametrize(
+    ("name", "denied"),
+    [
+        ("BSD-3-Clause-Clear", "BSD-3-Clause"),
+        ("GFDL-1.3-or-later", "GFDL-1.3-only"),
+        ("GFDL-1.2-only", "GFDL-1.3"),
+        ("Python-2.0.1", "Python-2.0"),
+    ],
+)
+def test_other_licenses_are_not_denied(project, name, denied):
+    project.license(name)
+    project.write("p.yml", rules(f"allow: ['*']\ndeny: [{denied}]"))
     assert project.scan("p.yml") == (0, "pass")
 
 
@@ -653,6 +942,37 @@ def test_bundled_policy_is_not_copied_next_to_your_own(project):
     assert project.scan("ai-ml-strict") == (2, "violation")
 
 
+@pytest.mark.parametrize("version", ["current", "2.0.3"])
+def test_own_policy_wins_over_the_unedited_bundled_copy(project, monkeypatch, version):
+    import hashlib
+
+    folder = PolicyManager(LCCConfig()).policy_dir
+    bundled = folder / "permissive.yaml"
+    if version == "2.0.3":
+        bundled.write_text(rules("allow: ['*']"))
+        monkeypatch.setattr("lcc.policy.base._SUPERSEDED_TEMPLATES", {hashlib.sha256(bundled.read_bytes()).hexdigest()})
+    (folder / "permissive.yml").write_text(rules("deny: [MIT]"))
+    project.license("MIT")
+    assert project.scan("permissive") == (2, "violation")
+    # An edited copy can be the one that the user means, so LCC does not choose.
+    bundled.write_text(bundled.read_text() + "\n# edited\n")
+    assert project.scan("permissive") == (1, None)
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root can write to read-only folders")
+def test_read_only_policy_folder_gives_a_clear_error(project, capsys):
+    folder = PolicyManager(LCCConfig()).policy_dir
+    source = str(project.write("in.yml", rules("deny: [MIT]")))
+    folder.chmod(0o555)
+    try:
+        for command in (["import", source], ["create", "--name", "mine"], ["delete", "permissive", "--yes"]):
+            capsys.readouterr()
+            assert main([*project.no_settings(), "policy", *command]) == 1, command
+            assert "Permission denied" in output(capsys), command
+    finally:
+        folder.chmod(0o755)
+
+
 # --- A name is not a path --------------------------------------------------
 
 
@@ -735,3 +1055,78 @@ def test_license_file_that_cannot_be_identified_holds_the_result(project, name):
     project.write(name, "All rights reserved. Ask us first.\n")
     _, status = project.scan("ai-ml-strict", "--context", "production")
     assert status == "warning"
+
+
+# --- READMEs ---------------------------------------------------------------
+
+MIT_TEXT = "MIT License\n\nPermission is hereby granted\n"
+UNCLEAR_README = {
+    "research license": "# X\n\n## License\n\nThis software is under the Acme Research License. Non-commercial use only.\n",
+    "name only": "# X\n\n## License\n\nThis software is under the Acme Research License. See LICENSE.\n",
+    "non-commercial": "# X\n\nMIT License. The weights are for non-commercial use.\n",
+    "research only": "# X\n\nFor research use only.\n",
+    "not for production": "# X\n\nThis is not for production.\n",
+    "at the end": "# X\n\n" + "Some text.\n" * 1000 + "\nLicense\n=======\n\nAsk the Acme legal team.\n",
+    "html": "<h1>X</h1>\n<h2>License</h2>\n<p>Acme terms apply.</p>\n",
+    "line": "# X\n\n**License:** Acme Internal\n",
+    "card": "---\nlicense: other\n---\n# X\n",
+    "card list": "---\nlicense: [mit, other]\n---\n# X\n",
+}
+CLEAR_README = {
+    "nothing": "# X\n\nA demo.\n",
+    "see file": "# X\n\n## License\n\nSee LICENSE\n",
+    "see link": "# X\n\n## License\n\nSee [the license](LICENSE.md) for details.\n",
+    "copying": "# X\n\n## License\n\nLicensed under the terms in COPYING\n",
+    "mit": "# X\n\n## License\n\nThis project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.\n",
+    "choice": "# X\n\n## License\n\nLicensed under either of Apache License, Version 2.0 or MIT license at your option.\n",
+    "copyleft choice": "# X\n\n## License\n\nDual licensed under the MIT or GPL-2.0 licenses.\n",
+    "bsd": "# X\n\n## License\n\nBSD License\n",
+    "commercial too": "# X\n\nFree for commercial and non-commercial use.\n\n## License\n\nMIT\n",
+    "compatible": "# X\n\n## License\n\nMIT, which is GPL compatible.\n",
+    "badge": "# X\n\n[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)\n",
+    "link target": "License\n-------\n\nUnder the `MIT License`_.\n\n.. _MIT License: https://example.com/LICENSE\n",
+    "other heading": "# X\n\n## License scanning\n\nFinds the Acme License.\n",
+    "card": "---\nlicense: mit\n---\n# X\n",
+}
+
+
+@pytest.mark.parametrize("case", UNCLEAR_README)
+@pytest.mark.parametrize("name", ["README.md", "sub/README.md"])
+def test_readme_with_terms_that_lcc_cannot_read_is_a_warning(project, case, name):
+    project.write("LICENSE", MIT_TEXT)
+    project.write(name, UNCLEAR_README[case])
+    assert project.scan("permissive", "--context", "saas") == (0, "warning")
+
+
+@pytest.mark.parametrize("case", CLEAR_README)
+def test_normal_readme_does_not_cause_a_warning(project, case):
+    project.write("LICENSE", MIT_TEXT)
+    project.write("README.md", CLEAR_README[case])
+    assert project.scan("permissive", "--context", "saas") == (0, "pass")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "## License\n\nThis project is under the SSPL-1.0.\n",
+        "## License\n\nCode: MIT. Server: SSPL-1.0.\n",
+        "---\nlicense: sspl-1.0\n---\n",
+    ],
+)
+def test_denied_license_in_a_readme_is_a_violation(project, text):
+    project.write("LICENSE", MIT_TEXT)
+    project.write("README.md", text)
+    assert project.scan("permissive", "--context", "saas") == (2, "violation")
+
+
+def test_readme_of_an_installed_package_says_nothing_about_the_project(project):
+    project.write("LICENSE", MIT_TEXT)
+    project.write("node_modules/a/README.md", UNCLEAR_README["research license"])
+    assert project.scan("permissive", "--context", "saas") == (0, "pass")
+
+
+@pytest.mark.parametrize("kind", ["model", "dataset"])
+def test_card_with_license_other_next_to_an_mit_file_is_a_warning(project, kind):
+    card(project, kind, "other")
+    project.write("LICENSE", MIT_TEXT)
+    assert project.scan("ai-ml-strict", "--context", "production") == (0, "warning")

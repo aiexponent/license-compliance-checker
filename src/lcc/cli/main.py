@@ -50,6 +50,7 @@ from lcc.policy import (
     PolicyDecision,
     PolicyError,
     PolicyManager,
+    contexts_without_rules,
     evaluate_policy,
     is_policy_path,
     policy_has_compatibility,
@@ -600,6 +601,13 @@ def handle_policy_validate(args: argparse.Namespace) -> int:
     if errors:
         for error in errors:
             console.print(f"[red]{error}[/red]")
+        return 1
+    for name in contexts_without_rules(data):
+        console.print(f"[yellow]Context '{name}' has no rules. A scan that uses it stops with an error.[/yellow]")
+    try:
+        resolve_context(data, None)
+    except PolicyError as exc:
+        console.print(f"[red]{exc}[/red]")
         return 1
     console.print("[green]Policy is valid.[/green]")
     return 0

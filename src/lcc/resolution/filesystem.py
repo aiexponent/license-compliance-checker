@@ -26,7 +26,9 @@ from pathlib import Path
 
 from lcc.config import LCCConfig
 from lcc.models import Component, LicenseEvidence
+from lcc.policy.expression import without_compatible
 from lcc.resolution.base import Resolver
+from lcc.resolution.readme import licenses_in_readme
 
 # License signatures, most specific first. Each is matched on word
 # boundaries so a short identifier (GPL) is not detected inside a longer one
@@ -49,6 +51,10 @@ _LICENSE_SIGNATURES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\blgpl\b"), "LGPL"),
     (re.compile(r"\bgpl\b"), "GPL"),
 ]
+
+
+_INSTALLED_PACKAGES = frozenset({"node_modules", "site-packages"})
+_README_LIMIT = 500_000
 
 
 class FileSystemResolver(Resolver):
@@ -87,22 +93,39 @@ class FileSystemResolver(Resolver):
         for candidate in self._iter_license_files(root):
             if self._ignored(candidate, root, ignore_patterns):
                 continue
-            expression = self._detect_spdx_identifier(candidate)
-            # Most READMEs do not name a license. That says nothing about the license.
-            if not expression and candidate.name.upper().startswith("README"):
-                continue
-            # Higher confidence if we detected a specific license (not UNKNOWN)
-            confidence = 0.7 if expression and expression != "UNKNOWN" else 0.2
-            evidences.append(
-                LicenseEvidence(
-                    source="filesystem",
-                    license_expression=expression or "UNKNOWN",
-                    confidence=confidence,
-                    raw_data={"path": str(candidate.relative_to(root))},
-                    url=None,
+            is_readme = candidate.name.upper().startswith("README")
+            expression = self._detect_spdx_identifier(candidate, is_readme=is_readme)
+            expressions = [expression or "UNKNOWN"]
+            if is_readme:
+                # Most READMEs do not name a license. That says nothing about the license.
+                expressions = self._readme_licenses(candidate, root)
+                # "GPL" is the title that LCC found. "MIT OR GPL-2.0" from the license section says more.
+                named = re.findall(r"[\w.+-]+", " ".join(expressions))
+                if expression and not any(name == expression or name.startswith(f"{expression}-") for name in named):
+                    expressions.insert(0, expression)
+            for item in expressions:
+                # Higher confidence if we detected a specific license (not UNKNOWN)
+                confidence = 0.7 if item != "UNKNOWN" else 0.2
+                evidences.append(
+                    LicenseEvidence(
+                        source="filesystem",
+                        license_expression=item,
+                        confidence=confidence,
+                        raw_data={"path": str(candidate.relative_to(root))},
+                        url=None,
+                    )
                 )
-            )
         return evidences
+
+    def _readme_licenses(self, path: Path, root: Path) -> list[str]:
+        # An installed package is a component of its own. Its README is not about this project.
+        if _INSTALLED_PACKAGES.intersection(path.relative_to(root).parts):
+            return []
+        try:
+            with path.open("r", encoding="utf-8", errors="ignore") as handle:
+                return licenses_in_readme(handle.read(_README_LIMIT))
+        except OSError:
+            return []
 
     def _resolve_root(self, component: Component) -> Path | None:
         if component.path:
@@ -151,9 +174,11 @@ class FileSystemResolver(Resolver):
         relative = path.relative_to(root)
         return any(fnmatch.fnmatch(str(relative), pattern) for pattern in patterns)
 
-    def _detect_spdx_identifier(self, path: Path) -> str | None:
+    def _detect_spdx_identifier(self, path: Path, *, is_readme: bool = False) -> str | None:
         try:
             with path.open("r", encoding="utf-8") as handle:
+                if is_readme:
+                    return self._extract_identifier(io.StringIO(without_compatible(handle.read(_README_LIMIT))))
                 return self._extract_identifier(handle)
         except UnicodeDecodeError:
             with path.open("rb") as handle:

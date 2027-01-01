@@ -474,7 +474,8 @@ def create_app(config_path: Path | None = None) -> FastAPI:
         for name in manager.list_policies():
             try:
                 policy = manager.load_policy(name)
-            except PolicyError:
+            except PolicyError as exc:
+                summaries.append(PolicySummaryDTO(name=name, description=str(exc), status="error"))
                 continue
             data = policy.data
             summaries.append(
@@ -577,6 +578,9 @@ def create_app(config_path: Path | None = None) -> FastAPI:
                 raise HTTPException(status_code=404, detail="Policy not found")
 
             policy_data = manager.parse_policy(payload.content, as_json=payload.format.lower() == "json")
+
+            if policy_data.get("name") != policy_name:
+                raise HTTPException(status_code=400, detail="Policy name mismatch")
 
             manager.save_policy(policy_name, policy_data)
 

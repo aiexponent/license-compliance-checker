@@ -19,7 +19,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Iterable, Sequence
+import re
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from importlib import resources as importlib_resources
 from pathlib import Path
@@ -40,15 +42,17 @@ from lcc.policy.expression import (
     first_match,
     gnu_names,
     is_known_exception,
-    is_known_license,
+    is_known_name,
     is_unresolved,
     license_inside,
+    licenses_in,
     matches,
     may_be_compound,
     may_be_one_of,
     names_several,
     parse_expression,
     split_exception,
+    without_compatible,
     words,
 )
 
@@ -78,8 +82,13 @@ _METADATA_KEYS = frozenset(
         "approved_date",
         "author",
         "authors",
+        "changelog",
+        "comment",
+        "comments",
         "contact",
         "created",
+        "created_at",
+        "created_by",
         "date",
         "description",
         "effective_date",
@@ -101,13 +110,20 @@ _METADATA_KEYS = frozenset(
         "status",
         "tags",
         "team",
+        "ticket",
         "title",
+        "type",
         "updated",
+        "updated_at",
+        "updated_by",
         "url",
         "version",
     }
 )
 _OVERRIDE_KEYS = frozenset({"decision", "explanation", "license", "reason"})
+# In an override, "status" looks like the decision, and a date looks like a limit that LCC would apply.
+_OVERRIDE_METADATA_KEYS = _METADATA_KEYS - {"status", "effective_date"}
+_DATE_LIMIT = re.compile(r"expir|^valid(?:_|ity|$)|until|effective|(?:start|end|from|to)_?(?:date|on|at)$|^(?:start|end|ends|starts)$")
 # What an override may decide, with the list names as other words for it.
 _DECISIONS = {
     "pass": "pass",
@@ -137,6 +153,9 @@ _SUPERSEDED_TEMPLATES = frozenset(
 )
 
 
+_MERGE_TAG = "tag:yaml.org,2002:merge"
+
+
 class PolicyError(RuntimeError):
     """Raised for invalid policy operations."""
 
@@ -164,15 +183,63 @@ def _check_yaml_nodes(root: Any) -> None:
         parents.add(id(node))
         stack.append((node, True))
         if isinstance(node, yaml.MappingNode):
-            keys = set()
+            keys: set[object] = set()
             for key, value in node.value:
-                if isinstance(key, yaml.ScalarNode):
+                if key.tag == _MERGE_TAG:
+                    _check_merge(key, value, is_repeated=_MERGE_TAG in keys)
+                    keys.add(_MERGE_TAG)
+                elif isinstance(key, yaml.ScalarNode):
                     if (key.tag, key.value) in keys:
                         raise PolicyError(f"Key '{key.value}' is repeated on line {key.start_mark.line + 1}.")
                     keys.add((key.tag, key.value))
                 stack += [(key, False), (value, False)]
         else:
             stack += [(item, False) for item in node.value]
+
+
+def _check_merge(key: Any, value: Any, *, is_repeated: bool) -> None:
+    """YAML keeps only the last of two ``<<`` lines, and only one of two ``deny`` lists that ``<<`` brings in."""
+    line = key.start_mark.line + 1
+    if is_repeated:
+        raise PolicyError(f"Key '<<' is repeated on line {line}. Only the last one would count. Write '<<: [*a, *b]'.")
+    seen: set[str] = set()
+    for source in value.value if isinstance(value, yaml.SequenceNode) else []:
+        names = {name.value for name, _ in _entries(source) if isinstance(name, yaml.ScalarNode)}
+        twice = sorted(names & seen & {*_LIST_KEYS, *_LIST_KEY_ALIASES, "overrides"})
+        if twice:
+            raise PolicyError(f"Line {line} merges two '{twice[0]}' entries. Only one would count. Write them out as one.")
+        seen |= names
+
+
+def _entries(node: Any) -> list[tuple[Any, Any]]:
+    """The keys and values of a mapping node, with those that ``<<`` brings in."""
+    entries = []
+    stack, seen = [node], set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, yaml.SequenceNode):
+            stack += node.value
+        elif isinstance(node, yaml.MappingNode):
+            stack += [value for key, value in node.value if key.tag == _MERGE_TAG]
+            entries += [(key, value) for key, value in node.value if key.tag != _MERGE_TAG]
+    return entries
+
+
+def _with_text_names(content: str, root: Any) -> str:
+    """Put quotes around context names such as 2024, 1.0 and on, which YAML reads as a number or as true."""
+    names = {}
+    for key, value in _entries(root):
+        if key.value == "default_context" and value.tag != "tag:yaml.org,2002:null":
+            names[value.start_mark.index] = value
+        elif key.value == "contexts":
+            names.update({name.start_mark.index: name for name, _ in _entries(value)})
+    for start, node in sorted(names.items(), reverse=True):
+        if isinstance(node, yaml.ScalarNode) and node.style is None and node.tag != "tag:yaml.org,2002:str":
+            content = f"{content[:start]}{json.dumps(node.value)}{content[node.end_mark.index:]}"
+    return content
 
 
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -251,6 +318,7 @@ class PolicyManager:
         self.policy_dir = base_dir
         # Bundled policies that could not be written to the folder, for example because it is read-only.
         self._unwritten: dict[Path, str] = {}
+        self._bundled_texts: set[str] = set()
         self._seed_templates()
         template_output = getattr(config, "template_dir", None)
         if template_output:
@@ -265,8 +333,10 @@ class PolicyManager:
             for resource in package_root.iterdir():
                 if resource.is_file() and resource.name.endswith((".yml", ".yaml")):
                     destination = self.policy_dir / resource.name
+                    content = resource.read_text(encoding="utf-8")
+                    self._bundled_texts.add(content)
                     if not self._files_named(destination.stem) or _is_superseded_template(destination):
-                        self._seed(destination, resource.read_text(encoding="utf-8"))
+                        self._seed(destination, content)
         except (ModuleNotFoundError, FileNotFoundError):  # pragma: no cover - defensive
             pass
 
@@ -281,8 +351,10 @@ class PolicyManager:
                 continue
             for pattern in ("*.yml", "*.yaml"):
                 for template in directory.glob(pattern):
+                    content = template.read_text(encoding="utf-8")
+                    self._bundled_texts.add(content)
                     if not self._files_named(template.stem):
-                        self._seed(self.policy_dir / template.name, template.read_text(encoding="utf-8"))
+                        self._seed(self.policy_dir / template.name, content)
 
     def _seed(self, destination: Path, content: str) -> None:
         try:
@@ -336,7 +408,8 @@ class PolicyManager:
             )
         path = self._policy_path(name)
         if path.exists():
-            path.unlink()
+            with _clear_file_errors(path):
+                path.unlink()
 
     def import_policy(self, source: Path) -> Path:
         if not source.exists():
@@ -347,7 +420,9 @@ class PolicyManager:
             raise PolicyError(f"Imported policy invalid: {', '.join(errors)}")
         name = data.get("name") or source.stem
         dest = self._policy_path(str(name))
-        dest.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+        with _clear_file_errors(dest):
+            dest.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+        self._unwritten.pop(dest, None)
         return dest
 
     def read_policy_file(self, path: Path) -> dict[str, object]:
@@ -359,7 +434,8 @@ class PolicyManager:
         policy = self.load_policy(name)
         if destination.is_dir():
             destination = destination / policy.path.name
-        destination.write_text(self._read_text(policy.path), encoding="utf-8")
+        with _clear_file_errors(destination):
+            destination.write_text(self._read_text(policy.path), encoding="utf-8")
         return destination
 
     def validate_policy(self, data: dict[str, object]) -> list[str]:
@@ -380,10 +456,10 @@ class PolicyManager:
                     errors.append(f"Context '{context_name}' must be a mapping.")
                     continue
                 for key in context_data:
-                    if key not in _CONTEXT_KEYS and not str(key).startswith("x-"):
+                    if key not in _CONTEXT_KEYS | _METADATA_KEYS and not str(key).startswith("x-"):
                         errors.append(
                             f"Context '{context_name}' has an unknown key '{key}', which would be ignored. "
-                            f"Known keys: {', '.join(sorted(_CONTEXT_KEYS))}. Start your own keys with 'x-'."
+                            f"Known keys: {', '.join(sorted(_CONTEXT_KEYS))}. For a key of your own, write 'x-{key}'."
                         )
                 for key in (*_LIST_KEYS, *_LIST_KEY_ALIASES):
                     value = context_data.get(key)
@@ -394,11 +470,6 @@ class PolicyManager:
                         problem = _list_item_problem(item, _LIST_KEY_ALIASES.get(key, key))
                         if problem:
                             errors.append(f"Context '{context_name}' key '{key}' has the item {item!r}. {problem}")
-                if not any(context_data.get(key) for key in (*_LIST_KEYS, *_LIST_KEY_ALIASES, "overrides")):
-                    errors.append(
-                        f"Context '{context_name}' has no rules, so it would deny nothing. Add a 'deny' or 'allow' "
-                        "list. To accept every license on purpose, write allow: ['*']."
-                    )
                 for reason_key in ("deny_reasons", "review_reasons"):
                     reasons = context_data.get(reason_key, {})
                     if reasons and not isinstance(reasons, dict):
@@ -427,8 +498,10 @@ class PolicyManager:
                             f"Context '{context_name}' must define non-empty 'preferred_order' when using "
                             "'prefer_order' preference."
                         )
+            if len(set(map(str, contexts))) < len(contexts):
+                errors.append("Two contexts have the same name.")
             default_context = data.get("default_context")
-            if default_context is not None and default_context not in list(contexts):
+            if default_context is not None and str(default_context) not in map(str, contexts):
                 errors.append(f"default_context '{default_context}' is not defined under 'contexts'.")
         for key in data:
             if key in _CONTEXT_KEYS - _METADATA_KEYS:
@@ -436,7 +509,7 @@ class PolicyManager:
             elif key not in _TOP_LEVEL_KEYS | _METADATA_KEYS and not str(key).startswith("x-"):
                 errors.append(
                     f"Unknown key '{key}' at the top level, which would be ignored. "
-                    f"LCC reads: {', '.join(sorted(_TOP_LEVEL_KEYS))}. Start your own keys with 'x-'."
+                    f"LCC reads: {', '.join(sorted(_TOP_LEVEL_KEYS))}. For a key of your own, write 'x-{key}'."
                 )
         return errors
 
@@ -487,10 +560,20 @@ class PolicyManager:
     def _policy_path(self, name: str) -> Path:
         files = self._files_named(name)
         if len(files) > 1:
+            # LCC put a bundled policy next to the user's own file with that name. The user's file counts.
+            files = [path for path in files if not self._is_bundled_copy(path)] or files[:1]
+        if len(files) > 1:
             raise PolicyError(
                 f"Policy '{name}' exists more than once: {', '.join(map(str, files))}. Keep one and delete the others."
             )
         return files[0] if files else self._path_in_folder(name, ".yaml")
+
+    def _is_bundled_copy(self, path: Path) -> bool:
+        """True for a bundled policy that the user did not edit."""
+        try:
+            return self._read_text(path) in self._bundled_texts or _is_superseded_template(path)
+        except (OSError, UnicodeDecodeError):
+            return False
 
     def _iter_policy_files(self) -> Iterable[Path]:
         for suffix in _POLICY_SUFFIXES:
@@ -510,8 +593,13 @@ class PolicyManager:
         """Parse policy text. It is not validated yet."""
         try:
             if yaml and not as_json:
-                _check_yaml_nodes(yaml.compose(content, Loader=yaml.SafeLoader))
-                return yaml.safe_load(content) or {}
+                root = yaml.compose(content, Loader=yaml.SafeLoader)
+                _check_yaml_nodes(root)
+                text = _with_text_names(content, root)
+                if text != content:
+                    # 2024 and "2024" are the same name now.
+                    _check_yaml_nodes(yaml.compose(text, Loader=yaml.SafeLoader))
+                return yaml.safe_load(text) or {}
             return json.loads(content, object_pairs_hook=_unique_keys)
         except PolicyError:
             raise
@@ -519,27 +607,58 @@ class PolicyManager:
             raise PolicyError(str(exc)) from exc
 
     def _write_policy(self, path: Path, data: dict[str, object]) -> None:
-        if path.suffix in {".yml", ".yaml"} and yaml:
-            path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
-        else:
-            path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        is_yaml = path.suffix in {".yml", ".yaml"} and yaml
+        with _clear_file_errors(path):
+            path.write_text(
+                yaml.safe_dump(data, sort_keys=False) if is_yaml else json.dumps(data, indent=2), encoding="utf-8"
+            )
         self._unwritten.pop(path, None)
 
 
 def resolve_context(policy: dict[str, Any], context: str | None) -> str:
     """Return the context to evaluate. An unknown name is an error, never a fallback."""
-    contexts = policy.get("contexts") or {}
+    contexts = _contexts_by_name(policy)
     reject_empty(context, "The policy context")
-    if context:
-        if context not in contexts:
-            raise PolicyError(f"Unknown policy context '{context}'. Available contexts: {', '.join(map(str, contexts))}.")
-        return context
     default_context = policy.get("default_context")
-    if default_context:
-        if default_context not in contexts:
-            raise PolicyError(f"default_context '{default_context}' is not defined in the policy.")
-        return str(default_context)
-    return str(next(iter(contexts)))
+    if context is not None:
+        name = str(context)
+        if name not in contexts:
+            raise PolicyError(f"Unknown policy context '{name}'. Available contexts: {', '.join(contexts)}.")
+    elif default_context is not None:
+        name = str(default_context)
+        if name not in contexts:
+            raise PolicyError(f"default_context '{name}' is not defined in the policy.")
+    elif contexts:
+        name = next(iter(contexts))
+    else:
+        raise PolicyError("The policy has no contexts.")
+    if not _has_rules(contexts[name]):
+        raise PolicyError(
+            f"Context '{name}' has no rules, so it would deny nothing. Add a 'deny' or 'allow' list. "
+            "To accept every license on purpose, write allow: ['*']."
+        )
+    return name
+
+
+def contexts_without_rules(policy: dict[str, Any]) -> list[str]:
+    """The contexts that a scan cannot use."""
+    return [name for name, context_data in _contexts_by_name(policy).items() if not _has_rules(context_data)]
+
+
+def _contexts_by_name(policy: dict[str, Any]) -> dict[str, Any]:
+    """The contexts with their names as text. A policy that did not come from a file can have a number as a name."""
+    contexts = policy.get("contexts") or {}
+    if not isinstance(contexts, dict):
+        raise PolicyError("'contexts' must be a mapping.")
+    named = {str(name): context_data for name, context_data in contexts.items()}
+    if len(named) < len(contexts):
+        raise PolicyError("Two contexts have the same name.")
+    return named
+
+
+def _has_rules(context_data: object) -> bool:
+    keys = (*_LIST_KEYS, *_LIST_KEY_ALIASES, "overrides")
+    return isinstance(context_data, dict) and any(context_data.get(key) for key in keys)
 
 
 def evaluate_policy(
@@ -567,14 +686,10 @@ def evaluate_policy(
         Optional component identifier used when checking overrides.
     """
 
-    contexts = policy.get("contexts") or {}
-    if not contexts:
-        return PolicyDecision(status="pass", context=context or "default", chosen_license=None)
-
     context_name = resolve_context(policy, context)
-    context_data: dict[str, Any] = contexts.get(context_name, {}) if isinstance(contexts, dict) else {}
+    context_data: dict[str, Any] = _contexts_by_name(policy)[context_name]
 
-    overrides = context_data.get("overrides", {}) if isinstance(context_data, dict) else {}
+    overrides = context_data.get("overrides", {})
     if isinstance(overrides, dict) and component_name and component_name in overrides:
         override_entry = overrides[component_name]
         problem = _override_problem(override_entry)
@@ -629,6 +744,15 @@ def evaluate_policy(
 # Internal helpers
 # ---------------------------------------------------------------------------
 
+@contextmanager
+def _clear_file_errors(path: Path) -> Iterator[None]:
+    try:
+        yield
+    except (OSError, UnicodeDecodeError) as exc:
+        reason = getattr(exc, "strerror", None) or exc
+        raise PolicyError(f"Could not write '{path}': {reason}. Check the rights of the file and its folder.") from exc
+
+
 def _ensure_list(value: object) -> list[str]:
     if isinstance(value, list):
         return [str(item) for item in value]
@@ -642,7 +766,13 @@ def _ensure_mapping(value: object) -> dict[str, str]:
 
 
 def _list_item_problem(item: object, key: str) -> str | None:
-    """Say what is wrong with an entry of ``allow``, ``deny`` or ``review``. Such an entry would match nothing."""
+    """Say what is wrong with an entry of ``allow``, ``deny`` or ``review``.
+
+    An entry of ``deny`` or ``review`` that matches nothing lets a license through.
+    In ``allow`` it is harmless, so any text is accepted there.
+    """
+    if key == "allow" and isinstance(item, str):
+        return None
     if not isinstance(item, str) or not item.strip():
         return (
             "Each item must be the name of one license as text, for example '- GPL-3.0'. "
@@ -654,9 +784,7 @@ def _list_item_problem(item: object, key: str) -> str | None:
     license_, exception = split_exception(text)
     if exception and (" " in exception or names_several(license_)):
         return "It must name one license and one exception, for example 'GPL-2.0-only WITH Classpath-exception-2.0'."
-    if key == "allow":
-        return None
-    if is_known_exception(text):
+    if is_known_exception(text) and not exception:
         return f"It is an exception, not a license. Name the license too, for example 'GPL-2.0-only WITH {text}'."
     named = license_inside(text)
     if named:
@@ -697,7 +825,14 @@ def _override_problem(entry: object) -> str | None:
     """Say what is wrong with an entry of ``overrides``."""
     if not isinstance(entry, dict):
         return "must be a mapping, for example {decision: violation, reason: ...}."
-    unknown = [str(key) for key in entry if key not in _OVERRIDE_KEYS and not str(key).startswith("x-")]
+    unknown = [
+        str(key) for key in entry if key not in _OVERRIDE_KEYS | _OVERRIDE_METADATA_KEYS and not str(key).startswith("x-")
+    ]
+    if unknown and _DATE_LIMIT.search(unknown[0].lower().replace("-", "_")):
+        return (
+            f"has the key '{unknown[0]}', but LCC does not start or end an override by date. The override would stay in "
+            f"force. Remove the key, and delete the override when it ends. To keep the date as a note, write 'x-{unknown[0]}'."
+        )
     if unknown:
         return f"has an unknown key '{unknown[0]}'. Known keys: {', '.join(sorted(_OVERRIDE_KEYS))}."
     decision = entry.get("decision", "warning")
@@ -726,13 +861,18 @@ def _context_list(context_data: dict[str, Any], key: str) -> list[str]:
 def _with_canonical_keys(data: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of a policy that only uses ``allow``, ``deny`` and ``review``."""
     contexts = {}
-    for name, context_data in data["contexts"].items():
+    for name, context_data in _contexts_by_name(data).items():
         canonical = {key: value for key, value in context_data.items() if key not in _LIST_KEY_ALIASES}
         for alias, key in _LIST_KEY_ALIASES.items():
             if alias in context_data:
                 canonical[key] = _context_list(context_data, key)
         contexts[name] = canonical
-    return {**data, "contexts": contexts}
+    default_context = data.get("default_context")
+    return {
+        **data,
+        "contexts": contexts,
+        **({"default_context": str(default_context)} if default_context is not None else {}),
+    }
 
 
 @dataclass(frozen=True, order=True)
@@ -781,11 +921,14 @@ class _Rules:
 
     def classify(self, name: str) -> _Severity:
         listed = self.listed(name)
+        if listed == _ALLOW and (self.deny or self.review) and not is_known_name(name):
+            # '*' says nothing about this license, and it can be one that the policy denies under another name.
+            return _ALLOW if first_match(name, [item for item in self.allow if item.strip("*? ")]) else _REVIEW
         if listed:
             return listed
         # When an allow list is defined, anything outside it falls back to review.
         # Without one, a name that LCC does not know can still be a denied license.
-        return _REVIEW if self.allow or not is_known_license(name) else _UNLISTED
+        return _REVIEW if self.allow or not is_known_name(name) else _UNLISTED
 
     def listed(self, name: str, exception: str | None = None) -> _Severity | None:
         """What the lists say, or None when no rule names this license."""
@@ -875,13 +1018,14 @@ def _judge_free_text(text: str, rules: _Rules) -> _Verdict:
     It can be denied for any license it seems to name. It is only allowed by a
     pattern that matches the whole text, and only when it names a single license.
     """
-    named = [*words(text), *sorted(gnu_names(text))]
+    own_text = without_compatible(text)
+    named = [*words(own_text), *sorted(gnu_names(own_text)), *(name for _, _, name in licenses_in(own_text))]
     denied = next((name for name in named if rules.listed(name) == _DENY), None)
     if denied:
         return _leaf_verdict(text, denied, _DENY, rules)
     severity = rules.classify(text)
     if severity < _REVIEW and not rules.allows_by_name(text):
-        if may_be_compound(text) or any(rules.needs_review(name) for name in named):
+        if own_text != text or may_be_compound(text) or any(rules.needs_review(name) for name in named):
             severity = _REVIEW
     return _leaf_verdict(text, text, severity, rules)
 

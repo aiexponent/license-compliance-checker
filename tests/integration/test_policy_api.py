@@ -6,6 +6,9 @@ import yaml
 import pytest
 from fastapi.testclient import TestClient
 
+from lcc.config import LCCConfig
+from lcc.policy import PolicyManager
+
 
 class TestPolicyListingAndRetrieval:
     """Test policy listing and retrieval operations."""
@@ -99,6 +102,27 @@ class TestPolicyUpdateIsEnforced:
         for content in (repeated, self.CONTENT.replace("deny", "denies")):
             assert self._put(test_app, admin_token, content).status_code == 400
         assert self._deny(test_app, admin_token) == before
+
+    def test_update_with_another_name_is_refused(self, test_app: TestClient, admin_token: str):
+        before = self._deny(test_app, admin_token)
+        response = self._put(test_app, admin_token, self.CONTENT.replace("ai-ml-strict", "other"))
+        assert response.status_code == 400
+        assert "name mismatch" in response.json()["detail"].lower()
+        assert self._deny(test_app, admin_token) == before
+
+    def test_policy_that_exists_twice_stays_in_the_list(self, test_app: TestClient, admin_token: str):
+        folder = PolicyManager(LCCConfig()).policy_dir
+        files = [folder / "twice.yml", folder / "twice.yaml"]
+        try:
+            for number, path in enumerate(files):
+                path.write_text(self.CONTENT.replace("ai-ml-strict", "twice") + f"# {number}\n")
+            response = test_app.get("/policies", headers={"Authorization": f"Bearer {admin_token}"})
+            entry = next(item for item in response.json() if item["name"] == "twice")
+            assert entry["status"] == "error"
+            assert "exists more than once" in entry["description"]
+        finally:
+            for path in files:
+                path.unlink(missing_ok=True)
 
     @pytest.mark.parametrize("name", ["../x", "..", "/tmp/lcc-policy-test", "a/../../x", "..\\x"])
     def test_name_cannot_leave_the_policy_folder(self, test_app: TestClient, admin_token: str, temp_dir, name: str):

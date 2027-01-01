@@ -19,30 +19,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A name without a version, such as `GPL`, needs review when the policy denies a version of it, such as `GPL-3.0`. It passed with `allow: ["*"]`.
 - A rule that denies `GPL`, `AGPL` or another family without a version denies every version of it.
 - A rule that names an exception, such as `GPL-2.0-only WITH Classpath-exception-2.0`, matches every spelling of the license.
-- A model or dataset card (`README.md`) in which LCC finds no license title is no longer a second source with an unknown license. A license file that LCC cannot identify still needs review.
+- A README that says nothing about the license is no longer a second source with an unknown license. This is true for every README in every project, not only for model and dataset cards. A license file that LCC cannot identify still needs review.
+- LCC now reads the license section of a README and the `license:` line of a card. A license named there is checked like one from a license file. The result needs review if the section has terms that LCC cannot read, if the card says `license: other`, or if the README has words such as "non-commercial", "research only" or "not for production".
+- The long and short names of other licenses match the rules too: `Mozilla Public License 2.0`, `MPLv2`, `SSPLv1`, `Server Side Public License`, `GNU Affero Public License v3`, `GPL-3.0.0` and the license names that PyPI uses. They gave a pass with `allow: ["*"]`.
+- A rule for a version matches every form of that version. `GFDL-1.3` also denies `GFDL-1.3-no-invariants-only`, and `CC-BY-NC-3.0` also denies `CC-BY-NC-3.0-DE`.
+- `MIT (GPL compatible)` is no longer a violation when the policy denies the GPL. It needs review.
+- Context names such as `2024`, `1.0` and `on` work. YAML reads them as a number or as true. Two contexts with the same name are an error.
 - A file or folder in the current folder can no longer replace a policy of the same name. A plain word after `--policy` is always a policy name. To use a file, write a path or a name that ends in `.yml`, `.yaml` or `.json`.
 - A policy update through the API is now used when the policy is stored as a `.yml` file. An invalid update is refused and the old policy stays.
 - A very long license expression no longer takes many seconds, and a deeply nested one no longer stops the scan. It needs review.
 - A policy name can no longer lead out of the policy folder. `lcc policy create --name ../x`, or an imported file with `name: ../x`, wrote a file outside it. A name that contains `/` or `\` is an error.
-- LCC works with a read-only policy folder. It uses the bundled copy of a policy that it cannot update.
+- LCC works with a read-only policy folder. It uses the bundled copy of a policy that it cannot update. `lcc policy import`, `create` and `delete` say that they cannot write there.
+- The API refuses a policy update with another `name` in the content (status `400`). A policy that cannot be loaded stays in the list of policies, with the status `error` and the reason.
 - If two sources report different licenses for one component, every license is checked. LCC no longer picks the one that passes.
 
 ### Changed
 - `--context` with a name the policy does not have is an error (exit code `1`). It was ignored.
 - If the active policy cannot be loaded, the scan stops with exit code `1`. It continued without a policy.
 - LCC rejects a policy file with a mistake that would make it ignore a rule. The message names the mistake. `lcc policy validate` shows it too. LCC rejects:
-  - unknown keys, at the top level, in a context and in an override. Use the prefix `x-` for your own keys. Common information keys, such as `author`, `owner` and `tags`, are accepted at the top level.
-  - repeated keys. YAML keeps only the last one.
-  - an entry in `allow`, `deny` or `review` that is not text or holds more than one license, such as `GPL-3.0, AGPL-3.0`.
+  - unknown keys, at the top level, in a context and in an override. Use the prefix `x-` for your own keys. Common information keys, such as `owner`, `notes`, `approved_by` and `ticket`, are accepted in all three places.
+  - a date limit in an override, such as `expires`. LCC does not end an override by date, so the exception would stay in force.
+  - repeated keys, and two `<<` lines in one place. YAML keeps only the last one.
+  - an entry in `deny` or `review` that holds more than one license, such as `GPL-3.0, AGPL-3.0`. In `allow`, any text is accepted.
+  - an entry in `allow`, `deny` or `review` that is not text.
   - an entry in `deny` or `review` that holds a versioned license ID and other words, such as `GPL-3.0 - strong copyleft`.
   - an override with a `decision` other than `pass`, `warning` or `violation`. `allow`, `review` and `deny` mean the same.
-  - a context without any rules.
   - a license in `deny_reasons` that is not in `deny` or `review`.
   - a license in `review_reasons` that is not in `review` or `deny`, if LCC would pass that license.
 - A `review` rule is now stronger than an `allow` rule. `allow: ["*"]` with `review: [GPL-*]` passed `GPL-3.0-only`. It now gives a warning. An `allow` entry that names the license without a wildcard is still stronger than a wider `review` entry: `allow: [LGPL-2.1-only]` with `review: [LGPL-*]` passes `LGPL-2.1-only`. The results of the bundled policies do not change.
 - An empty policy name or context is an error (exit code `1`). `--policy "$POLICY"` with an empty variable ran the scan without that policy. The same is true for an empty `--context`, `LCC_POLICY_CONTEXT`, `LCC_POLICY_DIR`, and for `active_policy` and `policy_context` in the config file. If you leave them out, nothing changes.
-- If a policy has no `allow` list, a license name that LCC does not know gives a warning. It gave a pass. Examples are `UNLICENSED` and `LicenseRef-Commercial`.
-- Two policy files with the same name, such as `team.yml` and `team.yaml`, are an error. LCC used the `.yml` file without a message.
+- A license name that LCC does not know gives a warning if the policy has no `allow` list, or if it has `allow: ["*"]` with a `deny` or `review` list. It gave a pass. Examples are `UNLICENSED` and `LicenseRef-Commercial`. To accept such a name, add it to `allow`.
+- `MIT License`, `BSD License`, `Apache Software License` and similar names are known names. `MIT License` is the same as `MIT`. A name without a version, such as `BSD License` or `GPL`, gives a warning if the policy denies or reviews a version of it.
+- A context without any rules is an error when a scan uses it. `lcc policy validate` names it.
+- Two policy files with the same name, such as `team.yml` and `team.yaml`, are an error. LCC used the `.yml` file without a message. If one of them is a bundled policy that you did not edit, LCC uses the other one.
 - `lcc policy validate` accepts a policy name as well as a file path.
 - `lcc policy delete` does not delete the active policy.
 - `ai-ml-strict` denies whole families, as its comments say: every RAIL, Llama, CC BY-NC, CC BY-ND, CC BY-SA, GPL, AGPL, LGPL, MPL and SSPL version. `ai-ml-permissive` denies every CC BY-NC, CC BY-ND and AGPL version and `GPL-3.0-or-later`. The `saas` context of `permissive` denies `GPL-3.0-or-later`.

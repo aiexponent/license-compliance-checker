@@ -183,7 +183,8 @@ def test_invalid_expressions_are_rejected(text):
         ("MIT AND", "warning"),
         ("MIT/GPL-3.0", "violation"),
         ("MIT, SSPL-1.0", "violation"),
-        ("MIT License", "warning"),
+        ("MIT License", "pass"),
+        ("MIT License and more", "warning"),
         ("BSD-3-Clause, something else", "warning"),
     ],
 )
