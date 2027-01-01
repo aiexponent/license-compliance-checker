@@ -43,6 +43,7 @@ from lcc.policy.expression import (
     is_known_license,
     is_unresolved,
     license_inside,
+    matches,
     may_be_compound,
     may_be_one_of,
     names_several,
@@ -140,20 +141,38 @@ class PolicyError(RuntimeError):
     """Raised for invalid policy operations."""
 
 
-if yaml:
+def _check_yaml_nodes(root: Any) -> None:
+    """Reject repeated keys and anchors that contain themselves.
 
-    class _PolicyLoader(yaml.SafeLoader):
-        """Reject repeated keys. YAML keeps only the last one, so a second ``deny`` would drop the first."""
-
-        def compose_mapping_node(self, anchor):  # type: ignore[no-untyped-def]
-            node = super().compose_mapping_node(anchor)
-            seen = set()
-            for key, _ in node.value:
+    YAML keeps only the last of two equal keys, so a second ``deny`` would drop
+    the first. This walks the nodes without recursion and visits each one once,
+    also when many aliases point to it.
+    """
+    seen: set[int] = set()
+    parents: set[int] = set()
+    stack = [(root, False)] if root is not None else []
+    while stack:
+        node, is_finished = stack.pop()
+        if is_finished:
+            parents.discard(id(node))
+            continue
+        if id(node) in parents:
+            raise PolicyError(f"The anchor on line {node.start_mark.line + 1} contains itself.")
+        if id(node) in seen or isinstance(node, yaml.ScalarNode):
+            continue
+        seen.add(id(node))
+        parents.add(id(node))
+        stack.append((node, True))
+        if isinstance(node, yaml.MappingNode):
+            keys = set()
+            for key, value in node.value:
                 if isinstance(key, yaml.ScalarNode):
-                    if (key.tag, key.value) in seen:
+                    if (key.tag, key.value) in keys:
                         raise PolicyError(f"Key '{key.value}' is repeated on line {key.start_mark.line + 1}.")
-                    seen.add((key.tag, key.value))
-            return node
+                    keys.add((key.tag, key.value))
+                stack += [(key, False), (value, False)]
+        else:
+            stack += [(item, False) for item in node.value]
 
 
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -164,6 +183,12 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise PolicyError(f"Key '{key}' is repeated.")
         data[key] = value
     return data
+
+
+def reject_empty(value: object, source: str) -> None:
+    """Stop on a value that was given but is empty, such as ``--policy "$POLICY"`` with POLICY not set."""
+    if isinstance(value, str) and not value.strip():
+        raise PolicyError(f"{source} is empty. Give it a value, or leave it out.")
 
 
 def is_policy_path(supplied: str) -> bool:
@@ -219,7 +244,9 @@ class PolicyManager:
 
     def __init__(self, config: LCCConfig) -> None:
         self.config = config
-        base_dir = Path(os.getenv("LCC_POLICY_DIR", Path.home() / ".lcc" / "policies"))
+        # An empty path is the current folder, so its files would become the policies.
+        reject_empty(os.getenv("LCC_POLICY_DIR"), "The environment variable LCC_POLICY_DIR")
+        base_dir = Path(os.path.abspath(os.getenv("LCC_POLICY_DIR", Path.home() / ".lcc" / "policies")))
         base_dir.mkdir(parents=True, exist_ok=True)
         self.policy_dir = base_dir
         # Bundled policies that could not be written to the folder, for example because it is read-only.
@@ -325,7 +352,7 @@ class PolicyManager:
 
     def read_policy_file(self, path: Path) -> dict[str, object]:
         if not path.exists():
-            raise PolicyError("Policy file not found")
+            raise PolicyError(f"Policy file not found: {path}")
         return self._read_policy(path)
 
     def export_policy(self, name: str, destination: Path) -> Path:
@@ -376,6 +403,7 @@ class PolicyManager:
                     reasons = context_data.get(reason_key, {})
                     if reasons and not isinstance(reasons, dict):
                         errors.append(f"Context '{context_name}' key '{reason_key}' must be a mapping.")
+                errors.extend(f"Context '{context_name}' {problem}" for problem in _unused_reasons(context_data))
                 overrides = context_data.get("overrides", {})
                 if overrides and not isinstance(overrides, dict):
                     errors.append(f"Context '{context_name}' overrides must be a mapping.")
@@ -441,8 +469,19 @@ class PolicyManager:
     # Internal helpers
     # ----------------------------
 
+    def _path_in_folder(self, name: str, suffix: str) -> Path:
+        """Return the path of a policy file. A name that leads out of the policy folder is an error."""
+        if name.strip() in {"", ".", ".."} or any(sign in name for sign in "/\\\0"):
+            raise PolicyError(f"{name!r} is not a policy name. A name cannot be empty, '.' or '..', or contain / or \\.")
+        # The file itself can be a link to a shared policy, so the path is normalized but links are not followed.
+        folder = os.path.join(os.path.abspath(self.policy_dir), "")
+        path = os.path.normpath(os.path.join(folder, f"{name}{suffix}"))
+        if not path.startswith(folder):
+            raise PolicyError(f"{name!r} is not a policy name. It leads out of the policy folder.")
+        return Path(path)
+
     def _files_named(self, name: str) -> list[Path]:
-        candidates = [self.policy_dir / f"{name}{suffix}" for suffix in _POLICY_SUFFIXES]
+        candidates = [self._path_in_folder(name, suffix) for suffix in _POLICY_SUFFIXES]
         return [path for path in candidates if path.exists() or path in self._unwritten]
 
     def _policy_path(self, name: str) -> Path:
@@ -451,7 +490,7 @@ class PolicyManager:
             raise PolicyError(
                 f"Policy '{name}' exists more than once: {', '.join(map(str, files))}. Keep one and delete the others."
             )
-        return files[0] if files else self.policy_dir / f"{name}.yaml"
+        return files[0] if files else self._path_in_folder(name, ".yaml")
 
     def _iter_policy_files(self) -> Iterable[Path]:
         for suffix in _POLICY_SUFFIXES:
@@ -471,7 +510,8 @@ class PolicyManager:
         """Parse policy text. It is not validated yet."""
         try:
             if yaml and not as_json:
-                return yaml.load(content, Loader=_PolicyLoader) or {}  # noqa: S506 - a SafeLoader
+                _check_yaml_nodes(yaml.compose(content, Loader=yaml.SafeLoader))
+                return yaml.safe_load(content) or {}
             return json.loads(content, object_pairs_hook=_unique_keys)
         except PolicyError:
             raise
@@ -489,6 +529,7 @@ class PolicyManager:
 def resolve_context(policy: dict[str, Any], context: str | None) -> str:
     """Return the context to evaluate. An unknown name is an error, never a fallback."""
     contexts = policy.get("contexts") or {}
+    reject_empty(context, "The policy context")
     if context:
         if context not in contexts:
             raise PolicyError(f"Unknown policy context '{context}'. Available contexts: {', '.join(map(str, contexts))}.")
@@ -626,6 +667,32 @@ def _list_item_problem(item: object, key: str) -> str | None:
     return None
 
 
+def _unused_reasons(context_data: dict[str, Any]) -> list[str]:
+    """Find a reason for a license that no list names. LCC would never act on it."""
+    allow, deny, review = (_context_list(context_data, key) for key in _LIST_KEYS)
+    problems = []
+    for key, target in (("deny_reasons", "deny"), ("review_reasons", "review")):
+        for name in _ensure_mapping(context_data.get(key)):
+            if _covers([*deny, *review], name):
+                continue
+            # With an allow list, a license that no list names needs review, and then LCC shows this reason.
+            if key == "review_reasons" and allow and not _covers(allow, name):
+                continue
+            problems.append(f"key '{key}' has a reason for '{name}', but '{target}' does not list it. Add it to '{target}'.")
+    return problems
+
+
+def _covers(patterns: list[str], name: str) -> bool:
+    """True when a pattern and ``name``, which can have a wildcard too, have a license in common."""
+    license_, exception = split_exception(name)
+    return any(
+        matches(license_, pattern, match_family=True)
+        or matches(license_, pattern, exception, match_family=True)
+        or matches(pattern, name, match_family=True)
+        for pattern in patterns
+    )
+
+
 def _override_problem(entry: object) -> str | None:
     """Say what is wrong with an entry of ``overrides``."""
     if not isinstance(entry, dict):
@@ -726,16 +793,28 @@ class _Rules:
             return _DENY
         # The wider match gives way to an allow entry that names this exact license,
         # for example deny GPL-2.0 with allow GPL-2.0-or-later.
-        named = [pattern for pattern in self.allow if "*" not in pattern]
-        if first_match(name, self.deny, exception, match_family=True) and not first_match(name, named, exception):
+        allowed_by_name = self.allows_by_name(name, exception)
+        if first_match(name, self.deny, exception, match_family=True) and not allowed_by_name:
             return _DENY
-        if is_unresolved(name) or (may_be_one_of(name, self.deny) and not first_match(name, named, exception)):
+        if is_unresolved(name) or self.needs_review(name, exception):
             return _REVIEW
-        if first_match(name, self.allow, exception):
-            return _ALLOW
-        if first_match(name, self.review, exception, match_family=True):
+        if may_be_one_of(name, [*self.deny, *self.review]) and not allowed_by_name:
             return _REVIEW
-        return None
+        return _ALLOW if first_match(name, self.allow, exception) else None
+
+    def allows_by_name(self, name: str, exception: str | None = None) -> bool:
+        return first_match(name, _without_wildcard(self.allow), exception) is not None
+
+    def needs_review(self, name: str, exception: str | None = None) -> bool:
+        """Review beats allow, but allow LGPL-2.1-only beats review LGPL-*."""
+        if first_match(name, _without_wildcard(self.review), exception):
+            return True
+        wide = first_match(name, self.review, exception, match_family=True)
+        return wide is not None and not self.allows_by_name(name, exception)
+
+
+def _without_wildcard(patterns: list[str]) -> list[str]:
+    return [pattern for pattern in patterns if not any(sign in pattern for sign in "*?[")]
 
 
 def _judge(text: str, rules: _Rules) -> _Verdict:
@@ -801,8 +880,9 @@ def _judge_free_text(text: str, rules: _Rules) -> _Verdict:
     if denied:
         return _leaf_verdict(text, denied, _DENY, rules)
     severity = rules.classify(text)
-    if severity < _REVIEW and may_be_compound(text) and text not in rules.allow:
-        severity = _REVIEW
+    if severity < _REVIEW and not rules.allows_by_name(text):
+        if may_be_compound(text) or any(rules.needs_review(name) for name in named):
+            severity = _REVIEW
     return _leaf_verdict(text, text, severity, rules)
 
 

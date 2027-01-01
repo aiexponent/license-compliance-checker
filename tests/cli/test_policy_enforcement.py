@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -39,6 +41,12 @@ class Project:
 
     def license(self, expression: str) -> None:
         self.write("LICENSE", f"SPDX-License-Identifier: {expression}\n")
+
+    def no_settings(self) -> list[str]:
+        """Use an empty config file. LCC finds the normal one before a test can change the home folder."""
+        config = self.root.parent / "empty.yml"
+        config.write_text("")
+        return ["--config", str(config)]
 
     def scan(self, policy: str, *extra: str) -> tuple[int, str | None]:
         """Scan and return the exit code and the worst policy status."""
@@ -355,6 +363,253 @@ def test_denied_exception_does_not_match_other_licenses(project, name):
     project.license(name)
     project.write("p.yml", rules("allow: ['*']\ndeny: ['GPL-2.0-only WITH Classpath-exception-2.0']"))
     assert project.scan("p.yml") == (0, "pass")
+
+
+# --- Review and allow ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "body", "expected"),
+    [
+        ("GPL-3.0-only", "allow: ['*']\nreview: [GPL-*]", "warning"),
+        ("GPLv3", "allow: ['*']\nreview: [GPL-3.0]", "warning"),
+        ("GPL-3.0-or-later", "allow: [GPL-*]\nreview: [GPL-3.0]", "warning"),
+        ("LGPL-2.1-only", "allow: [LGPL-*]\nreview: [LGPL-2.1-only]", "warning"),
+        ("MIT", "allow: [MIT]\nreview: [MIT]", "warning"),
+        ("GPL", "allow: ['*']\nreview: [GPL-3.0]", "warning"),
+        ("Licensed under GPL-3.0", "allow: ['*']\nreview: [GPL-3.0]", "warning"),
+        ("MIT AND GPL-3.0-only", "allow: ['*']\nreview: [GPL-*]", "warning"),
+        ("GPL-2.0-only WITH Classpath-exception-2.0", "allow: ['*']\nreview: ['GPL-2.0 WITH *']", "warning"),
+    ],
+)
+def test_review_beats_allow(project, name, body, expected):
+    project.license(name)
+    project.write("p.yml", rules(body))
+    assert project.scan("p.yml") == (0, expected)
+
+
+@pytest.mark.parametrize(
+    ("name", "body"),
+    [
+        ("LGPL-2.1-only", "allow: [LGPL-2.1-only]\nreview: [LGPL-*]"),
+        ("LGPLv2.1", "allow: [LGPL-2.1]\nreview: [LGPL]"),
+        ("GPL-2.0-or-later", "allow: [GPL-2.0-or-later]\nreview: [GPL-2.0]"),
+        ("MIT OR GPL-3.0-only", "allow: ['*']\nreview: [GPL-*]"),
+        ("LGPL-3.0-only", "allow: ['*']\nreview: [GPL-*]"),
+    ],
+)
+def test_allow_by_name_beats_a_wider_review_rule(project, name, body):
+    project.license(name)
+    project.write("p.yml", rules(body))
+    assert project.scan("p.yml") == (0, "pass")
+
+
+def test_deny_beats_review_and_allow(project):
+    project.license("GPL-3.0-only")
+    project.write("p.yml", rules("allow: ['*']\nreview: [GPL-3.0]\ndeny: [GPL-*]"))
+    assert project.scan("p.yml") == (2, "violation")
+
+
+# --- Reasons ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("body", "name", "target"),
+    [
+        ("allow: ['*']\ndeny: [GPL-3.0]\ndeny_reasons: {SSPL-1.0: no}", "SSPL-1.0", "deny"),
+        ("allow: [MIT]\ndeny_reasons: {SSPL-1.0: no}", "SSPL-1.0", "deny"),
+        ("deny: [GPL-3.0-only]\ndeny_reasons: {AGPL-*: no}", "AGPL-*", "deny"),
+        ("deny: [GPL-3.0]\nreview_reasons: {SSPL-1.0: look}", "SSPL-1.0", "review"),
+        ("allow: ['*']\nreview: [GPL-*]\nreview_reasons: {SSPL-1.0: look}", "SSPL-1.0", "review"),
+    ],
+)
+def test_reason_for_a_license_that_no_list_names_is_rejected(project, capsys, body, name, target):
+    project.license("SSPL-1.0")
+    project.write("p.yml", rules(body))
+    assert main(["policy", "validate", "p.yml"]) == 1
+    text = output(capsys)
+    assert f"'{name}'" in text and f"Add it to '{target}'" in text
+    assert project.scan("p.yml") == (1, None)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "deny: [GPL-3.0]\ndeny_reasons: {GPL-*: no}",
+        "deny: [GPL-*]\ndeny_reasons: {GPL-3.0-only: no, GPLv2: no}",
+        "deny: [GPL-3.0]\ndeny_reasons: {GPL-3.0-or-later: no}",
+        "denied: [GPLv3]\ndeny_reasons: {GPL-3.0: no}",
+        "deny: ['GPL-2.0-only WITH Classpath-exception-2.0']\ndeny_reasons: {GPL-2.0 WITH Classpath-exception-2.0: no}",
+        # policy/templates/government.yaml says why a license in review must not be used elsewhere.
+        "allow: [MIT]\nreview: [SSPL-1.0]\ndeny_reasons: {SSPL-1.0: only for prototypes}",
+        # A license that is not on the allow list needs review, and the scan shows this reason.
+        "allow: [MIT]\nreview_reasons: {Unlicense: ask legal, UNKNOWN: look it up}",
+    ],
+)
+def test_reason_for_a_listed_license_is_accepted(project, body):
+    project.write("p.yml", rules(body))
+    assert main(["policy", "validate", "p.yml"]) == 0
+
+
+# --- Empty values ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("empty", ["", "  "])
+@pytest.mark.parametrize("option", ["--policy", "--context"])
+def test_empty_option_is_an_error(project, capsys, option, empty):
+    project.license("SSPL-1.0")
+    values = {"--policy": "permissive", "--context": "saas", option: empty}
+    assert project.scan(values["--policy"], "--context", values["--context"]) == (1, None)
+    assert f"({option}) is empty" in output(capsys)
+
+
+def test_empty_context_without_a_policy_is_an_error(project):
+    project.license("MIT")
+    assert main([*project.no_settings(), "scan", ".", "--offline", "--context", ""]) == 1
+
+
+def test_empty_option_is_an_error_in_the_other_commands(project, capsys):
+    report = str(project.write("r.json", '{"findings": [{"component": {"name": "a"}, "resolved_license": "MIT"}]}'))
+    assert main(["policy", "test", "permissive", report, "--context", ""]) == 1
+    assert main(["interactive", "--report", report, "--policy", ""]) == 1
+    assert main(["interactive", "--report", report, "--context", ""]) == 1
+    assert main(["queue", "submit", ".", "--policy", ""]) == 1
+    assert output(capsys).count("is empty") == 4
+
+
+@pytest.mark.parametrize("setting", ['active_policy: ""', "active_policy:", 'policy_context: ""', "policy_context:"])
+def test_empty_setting_in_the_config_file_is_an_error(project, capsys, setting):
+    project.license("SSPL-1.0")
+    config = project.root.parent / "config.yml"
+    config.write_text(f"{setting}\n")
+    assert main(["--config", str(config), "scan", ".", "--offline"]) == 1
+    assert setting.split(":")[0] in output(capsys)
+    # A value on the command line is used instead.
+    options = ["--policy", "permissive", "--context", "saas"]
+    assert main(["--config", str(config), "scan", ".", "--offline", *options]) == 2
+
+
+def test_empty_context_from_the_environment_is_an_error(project):
+    project.license("MIT")
+    # LCCConfig reads this variable once, when the module is imported, so use a new process.
+    env = {**os.environ, "LCC_POLICY_CONTEXT": ""}
+    command = [sys.executable, "-m", "lcc.cli.main", "scan", ".", "--offline", "--policy", "permissive"]
+    result = subprocess.run(command, env=env, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "LCC_POLICY_CONTEXT" in result.stdout
+
+
+def test_empty_policy_folder_setting_is_an_error(project, monkeypatch, capsys):
+    monkeypatch.setenv("LCC_POLICY_DIR", "")
+    project.license("SSPL-1.0")
+    project.write("mine.yml", rules("allow: ['*']"))
+    assert project.scan("mine") == (1, None)
+    assert main(["policy", "list"]) == 1
+    assert "LCC_POLICY_DIR" in output(capsys)
+    assert sorted(path.name for path in project.root.iterdir()) == ["LICENSE", "mine.yml"]
+
+
+def test_values_that_are_not_given_keep_working(project):
+    project.license("SSPL-1.0")
+    assert main([*project.no_settings(), "scan", ".", "--offline"]) == 0
+    assert project.scan("permissive") == (2, "violation")
+
+
+# --- Names that are paths --------------------------------------------------
+
+
+def files_outside(project: Project) -> set[str]:
+    """Every file under the test folder that is not in the policy folder."""
+    top = project.root.parent
+    return {
+        str(path.relative_to(top))
+        for path in top.rglob("*")
+        if path.is_file() and not path.is_relative_to(top / "home" / "policies")
+    }
+
+
+@pytest.mark.parametrize("name", ["../x", "../../project/x", "sub/../../x", "..", "ABSOLUTE"])
+def test_policy_name_cannot_leave_the_policy_folder(project, capsys, name):
+    name = str(project.root / "x") if name == "ABSOLUTE" else name
+    main(["policy", "list"])
+    before = files_outside(project)
+    assert main(["policy", "create", "--name", name]) == 1
+    assert "is not a policy name" in output(capsys)
+    assert files_outside(project) == before
+
+
+@pytest.mark.parametrize("name", ["../x", "../../project/x", "ABSOLUTE"])
+def test_files_outside_the_policy_folder_are_not_read_or_deleted(project, capsys, name):
+    """The policies below are valid and exist, but they are not in the policy folder."""
+    main(["policy", "list"])
+    inside = project.write("x.yaml", rules("allow: ['*']"))
+    beside = project.write("../home/x.yaml", rules("allow: ['*']"))
+    report = str(project.write("r.json", '{"findings": [{"component": {"name": "a"}, "resolved_license": "MIT"}]}'))
+    name = str(project.root / "x") if name == "ABSOLUTE" else name
+    for command in (["show", name], ["apply", name], ["test", name, report], ["export", name, "out"], ["delete", name, "--yes"]):
+        capsys.readouterr()
+        assert main(["policy", *command]) == 1, command
+        assert "is not a policy name" in output(capsys), command
+    assert inside.exists() and beside.exists()
+
+
+@pytest.mark.parametrize("name", ["../x", "..", "ABSOLUTE", "a/b"])
+def test_imported_policy_name_cannot_leave_the_policy_folder(project, capsys, name):
+    main(["policy", "list"])
+    name = str(project.root / "x") if name == "ABSOLUTE" else name
+    source = project.write("in.yml", rules("deny: [MIT]").replace("name: t", f"name: {name}"))
+    before = files_outside(project)
+    assert main(["policy", "import", str(source)]) == 1
+    assert "is not a policy name" in output(capsys)
+    assert files_outside(project) == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links need extra rights on Windows")
+def test_linked_policy_folder_and_linked_policy_file_work(project, monkeypatch):
+    shared = project.root.parent / "shared"
+    (shared / "policies").mkdir(parents=True)
+    (shared / "team.yml").write_text(rules("deny: [SSPL-1.0]"))
+    (shared / "policies" / "team.yml").symlink_to(shared / "team.yml")
+    link = project.root.parent / "link"
+    link.symlink_to(shared / "policies")
+    monkeypatch.setenv("LCC_POLICY_DIR", str(link))
+    project.license("SSPL-1.0")
+    assert project.scan("team") == (2, "violation")
+    assert main(["policy", "create", "--name", "mine"]) == 0
+    assert (shared / "policies" / "mine.yaml").exists()
+
+
+# --- YAML anchors ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "contexts: &c\n  production: *c\n",
+        "contexts:\n  production:\n    deny: &d [GPL-3.0, *d]\n",
+        "contexts:\n  production: {deny: " + "[" * 5000 + "]" * 5000 + "}\n",
+    ],
+)
+def test_endless_or_very_deep_yaml_is_an_error(project, capsys, text):
+    project.license("GPL-3.0-only")
+    project.write("p.yml", HEAD + text)
+    assert project.scan("p.yml") == (1, None)
+    assert "could not be read" in output(capsys)
+
+
+def test_shared_anchors_are_read_once(project):
+    levels = ["x-0: &a0 [MIT, MIT]"] + [f"x-{n}: &a{n} [{', '.join([f'*a{n - 1}'] * 9)}]" for n in range(1, 30)]
+    project.write("p.yml", "\n".join(levels) + "\n" + rules("deny: &d [GPL-3.0]\nreview: [MIT]"))
+    project.license("GPL-3.0-only")
+    assert project.scan("p.yml") == (2, "violation")
+
+
+def test_repeated_key_below_an_anchor_is_rejected(project, capsys):
+    project.license("GPL-3.0-only")
+    base = "  _base: &base\n    deny: [GPL-3.0]\n    deny: [SSPL-1.0]\n"
+    project.write("p.yml", f"{HEAD}contexts:\n{base}  production:\n    <<: *base\n")
+    assert project.scan("p.yml", "--context", "production") == (1, None)
+    assert "'deny' is repeated on line 6" in output(capsys)
 
 
 # --- Policy folder ---------------------------------------------------------

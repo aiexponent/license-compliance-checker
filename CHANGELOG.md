@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A file or folder in the current folder can no longer replace a policy of the same name. A plain word after `--policy` is always a policy name. To use a file, write a path or a name that ends in `.yml`, `.yaml` or `.json`.
 - A policy update through the API is now used when the policy is stored as a `.yml` file. An invalid update is refused and the old policy stays.
 - A very long license expression no longer takes many seconds, and a deeply nested one no longer stops the scan. It needs review.
+- A policy name can no longer lead out of the policy folder. `lcc policy create --name ../x`, or an imported file with `name: ../x`, wrote a file outside it. A name that contains `/` or `\` is an error.
 - LCC works with a read-only policy folder. It uses the bundled copy of a policy that it cannot update.
 - If two sources report different licenses for one component, every license is checked. LCC no longer picks the one that passes.
 
@@ -36,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - an entry in `deny` or `review` that holds a versioned license ID and other words, such as `GPL-3.0 - strong copyleft`.
   - an override with a `decision` other than `pass`, `warning` or `violation`. `allow`, `review` and `deny` mean the same.
   - a context without any rules.
+  - a license in `deny_reasons` that is not in `deny` or `review`.
+  - a license in `review_reasons` that is not in `review` or `deny`, if LCC would pass that license.
+- A `review` rule is now stronger than an `allow` rule. `allow: ["*"]` with `review: [GPL-*]` passed `GPL-3.0-only`. It now gives a warning. An `allow` entry that names the license without a wildcard is still stronger than a wider `review` entry: `allow: [LGPL-2.1-only]` with `review: [LGPL-*]` passes `LGPL-2.1-only`. The results of the bundled policies do not change.
+- An empty policy name or context is an error (exit code `1`). `--policy "$POLICY"` with an empty variable ran the scan without that policy. The same is true for an empty `--context`, `LCC_POLICY_CONTEXT`, `LCC_POLICY_DIR`, and for `active_policy` and `policy_context` in the config file. If you leave them out, nothing changes.
 - If a policy has no `allow` list, a license name that LCC does not know gives a warning. It gave a pass. Examples are `UNLICENSED` and `LicenseRef-Commercial`.
 - Two policy files with the same name, such as `team.yml` and `team.yaml`, are an error. LCC used the `.yml` file without a message.
 - `lcc policy validate` accepts a policy name as well as a file path.

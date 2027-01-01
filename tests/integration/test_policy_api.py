@@ -100,6 +100,17 @@ class TestPolicyUpdateIsEnforced:
             assert self._put(test_app, admin_token, content).status_code == 400
         assert self._deny(test_app, admin_token) == before
 
+    @pytest.mark.parametrize("name", ["../x", "..", "/tmp/lcc-policy-test", "a/../../x", "..\\x"])
+    def test_name_cannot_leave_the_policy_folder(self, test_app: TestClient, admin_token: str, temp_dir, name: str):
+        before = {path for path in temp_dir.rglob("*.y*ml")}
+        response = test_app.post(
+            "/policies",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"name": name, "content": self.CONTENT.replace("ai-ml-strict", repr(name)), "format": "yaml"},
+        )
+        assert 400 <= response.status_code < 500
+        assert {path for path in temp_dir.rglob("*.y*ml")} == before
+
 
 class TestPolicyCreation:
     """Test policy creation operations."""

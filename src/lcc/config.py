@@ -104,6 +104,8 @@ def load_config(path: Path | None = None) -> LCCConfig:
 
     cfg = LCCConfig()
     for key, value in data.items():
+        if key in ("active_policy", "policy_context") and value is None:
+            value = ""  # written without a value, which is a mistake and not the same as left out
         if hasattr(cfg, key):
             setattr(cfg, key, value)
     if isinstance(cfg.decision_log_path, str):

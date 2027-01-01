@@ -53,6 +53,7 @@ from lcc.policy import (
     evaluate_policy,
     is_policy_path,
     policy_has_compatibility,
+    reject_empty,
     resolve_context,
     run_compatibility_check,
 )
@@ -320,7 +321,12 @@ def main(argv: Iterable[str] | None = None) -> int:
         parser.print_help()
         return 1
 
-    return args.func(args)
+    try:
+        return args.func(args)
+    except PolicyError as exc:
+        # For example an empty LCC_POLICY_DIR, which stops every command that reads policies.
+        Console().print(f"[red]{exc}[/red]")
+        return 1
 
 
 def handle_unimplemented(args: argparse.Namespace) -> int:  # pragma: no cover - simple stub
@@ -832,7 +838,7 @@ def handle_interactive(args: argparse.Namespace) -> int:
 
     report = _deserialize_report(report_data)
 
-    if args.policy or args.context:
+    if args.policy is not None or args.context is not None:
         config_path = Path(args.config) if getattr(args, "config", None) else None
         config = load_config(config_path)
         if getattr(args, "context", None):
@@ -1378,6 +1384,14 @@ def apply_policy_to_report(
     supplied_policy: str | None = None,
     context: str | None = None,
 ) -> tuple[int, dict[str, Any] | None]:
+    reject_empty(supplied_policy, "The policy name (--policy)")
+    reject_empty(context, "The policy context (--context)")
+    if supplied_policy is None:
+        reject_empty(config.active_policy, "The setting 'active_policy' in the config file")
+    if context is None:
+        reject_empty(
+            config.policy_context, "The policy context (LCC_POLICY_CONTEXT, or 'policy_context' in the config file)"
+        )
     manager = PolicyManager(config)
     policy_payload, policy_name = _resolve_policy_definition(manager, supplied_policy)
     opa_client = None
@@ -1492,8 +1506,8 @@ def _resolve_policy_definition(
     manager: PolicyManager, supplied: str | None
 ) -> tuple[dict[str, Any] | None, str | None]:
     if supplied:
-        path = Path(supplied)
-        if is_policy_path(supplied) and path.exists():
+        if is_policy_path(supplied):
+            path = Path(supplied)
             return manager.load_policy_file(path), path.stem
         policy = manager.load_policy(supplied)
         return policy.data, policy.name
@@ -1638,6 +1652,8 @@ def handle_queue_submit(args: argparse.Namespace) -> int:
         )
         return 1
 
+    reject_empty(args.policy, "The policy name (--policy)")
+    reject_empty(args.context, "The policy context (--context)")
     console = Console()
     config_path = Path(args.config) if getattr(args, "config", None) else None
     config = load_config(config_path)
