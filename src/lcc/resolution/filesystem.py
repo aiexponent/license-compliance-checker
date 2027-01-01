@@ -88,6 +88,9 @@ class FileSystemResolver(Resolver):
             if self._ignored(candidate, root, ignore_patterns):
                 continue
             expression = self._detect_spdx_identifier(candidate)
+            # Most READMEs do not name a license. That says nothing about the license.
+            if not expression and candidate.name.upper().startswith("README"):
+                continue
             # Higher confidence if we detected a specific license (not UNKNOWN)
             confidence = 0.7 if expression and expression != "UNKNOWN" else 0.2
             evidences.append(
