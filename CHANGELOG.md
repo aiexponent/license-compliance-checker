@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Some builds that passed with 2.0.3 will now fail.** The licenses were not allowed before either: LCC did not apply the rule. Run a scan with the new version before you upgrade a required CI check.
+
+### Fixed
+- The bundled policies `ai-ml-strict`, `ai-ml-permissive` and `ai-ml-research` now enforce their denied licenses. They used the keys `allowed` and `denied`, which the policy engine ignored, so a denied license such as `cc-by-nc-4.0` gave a warning or a pass and exit code `0`. Your own policies that use `allowed` and `denied` are enforced too.
+- `A AND B` now needs both licenses to be acceptable. `MIT AND SSPL-1.0` passed when `SSPL-1.0` was denied.
+- Nested expressions and operators in lower case are read correctly. `A OR B` picks the best option, and the decision records which one.
+- `UNKNOWN`, `NOASSERTION` and an empty license never pass, even with `allow: ["*"]`. They need review.
+- Different spellings of one license match the same rule: `LicenseRef-` names, `GPL-3.0` and `GPL-3.0-only`, `GPL-3.0+` and `GPL-3.0-or-later`. A rule that denies `AGPL-3.0` also denies `AGPL-3.0-or-later`, unless the policy allows that license by name.
+- If two sources report different licenses for one component, every license is checked. LCC no longer picks the one that passes.
+
+### Changed
+- `--context` with a name the policy does not have is an error (exit code `1`). It was ignored.
+- If the active policy cannot be loaded, the scan stops with exit code `1`. It continued without a policy.
+- A policy with unknown keys in a context is rejected. Use the prefix `x-` for your own keys.
+- `lcc policy delete` does not delete the active policy.
+- `ai-ml-strict` denies whole families, as its comments say: every Llama, CC BY-NC, CC BY-ND, CC BY-SA, GPL, AGPL, LGPL, MPL and SSPL version. `ai-ml-permissive` denies every CC BY-NC, CC BY-ND and AGPL version and `GPL-3.0-or-later`. The `saas` context of `permissive` denies `GPL-3.0-or-later`.
+- Copies of the bundled policies in `~/.lcc/policies` are updated if you did not edit them. Edited copies are kept.
+
+### Added
+- `dual_license_mode: all` in a policy context requires every option of an `OR` expression to be acceptable.
+
 ### Planned
 - SBOM API endpoints (currently CLI-only due to library migration)
 - Policy write operations via API (POST, PUT, DELETE endpoints)

@@ -39,6 +39,7 @@ contexts:
       - SSPL-1.0
       - AGPL-*
       - GPL-3.0
+      - GPL-3.0-or-later
     review:
       - LGPL-*
       - MPL-*
@@ -46,6 +47,7 @@ contexts:
       SSPL-1.0: "Service-level copyleft incompatible with SaaS offerings."
       AGPL-*: "Network copyleft obligations conflict with hosted delivery."
       GPL-3.0: "Strong copyleft unsuitable for proprietary SaaS deployments."
+      GPL-3.0-or-later: "Strong copyleft unsuitable for proprietary SaaS deployments."
     review_reasons:
       LGPL-*: "Dynamic linking may be acceptable; verify deployment architecture."
       MPL-*: "Ensure file-level copyleft obligations are understood."

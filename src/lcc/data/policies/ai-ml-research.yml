@@ -1,10 +1,10 @@
 ---
 name: ai-ml-research
 description: Permissive policy for academic and non-commercial AI/ML research
-version: "1.0.0"
+version: "1.1.0"
 contexts:
   research:
-    allowed:
+    allow:
       # All traditional open source
       - MIT
       - Apache-2.0
@@ -67,13 +67,13 @@ contexts:
       # Competition-only
       - kaggle-competition
 
-    denied:
+    deny:
       # None - research is typically unrestricted
       # Only deny if incompatible with research ethics
       []
 
   publication:
-    allowed:
+    allow:
       # For models/code included in publications
       - MIT
       - Apache-2.0
@@ -106,14 +106,14 @@ contexts:
       - cc-by-nc-4.0
       - cc-by-nc-sa-4.0
 
-    denied:
+    deny:
       # Cannot redistribute in publication
       - openai-gpt  # API-only
       - anthropic-claude  # API-only
       - kaggle-competition  # Cannot redistribute
 
   teaching:
-    allowed:
+    allow:
       # All non-commercial uses
       - MIT
       - Apache-2.0
@@ -135,7 +135,7 @@ contexts:
       - openai-gpt
       - anthropic-claude
 
-    denied:
+    deny:
       # Competition datasets not suitable for teaching
       - kaggle-competition
 

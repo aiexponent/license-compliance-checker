@@ -52,6 +52,7 @@ dependencies = [
   "pyyaml>=6.0",
   "cyclonedx-python-lib[json-validation,xml-validation]>=5.0.0",
   "spdx-tools>=0.8.0",
+  "license-expression>=30.0.0",
   "packageurl-python>=0.11.0",
   "huggingface-hub>=0.19.0",
   "python-gnupg>=0.5.0",

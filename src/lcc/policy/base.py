@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-import fnmatch
+import hashlib
 import json
 import os
 import shutil
@@ -32,6 +32,53 @@ except ModuleNotFoundError:  # pragma: no cover
     yaml = None  # type: ignore
 
 from lcc.config import LCCConfig
+from lcc.policy.expression import (
+    Compound,
+    Expression,
+    ExpressionError,
+    License,
+    first_match,
+    is_known_exception,
+    is_unresolved,
+    may_be_compound,
+    parse_expression,
+    words,
+)
+
+# Older policies, and our own guide, spell the list names this way.
+_LIST_KEY_ALIASES = {"allowed": "allow", "denied": "deny"}
+_LIST_KEYS = ("allow", "deny", "review")
+_CONTEXT_KEYS = frozenset(
+    {
+        *_LIST_KEYS,
+        *_LIST_KEY_ALIASES,
+        "deny_reasons",
+        "description",
+        "dual_license_mode",
+        "dual_license_preference",
+        "explanation",
+        "overrides",
+        "preferred_order",
+        "review_reasons",
+    }
+)
+
+# SHA-256 of bundled policies that a newer release replaced. Policies are copied
+# to the user's folder once, so a corrected policy would never reach people who
+# already have a copy. A copy that still matches one of these was not edited by
+# the user and is safe to replace. When you change a bundled policy, add the hash
+# of the version you are replacing.
+_SUPERSEDED_TEMPLATES = frozenset(
+    {
+        "7d5ac2faccb05c357b3baad9478268c6f33b37f7562f3efd7198d2cc5d75df11",  # ai-ml-permissive, 1.0.0 to 2.0.3
+        "d31f1d5d1befb408a6211a8901f0de244abe293dfaa51fb328314c17105ced13",  # ai-ml-research, 1.0.0 to 2.0.3
+        "a0b61efaa7a2d27284e92c79993c67ebd8392f6180f50ff3bafddb790ff7bbbf",  # ai-ml-strict, 1.0.0 to 2.0.3
+        "b57183eccf27f18817c3bb93588b55c8525f93ee529bb7420001a3eb70b4e20b",  # copyleft-friendly
+        "54aa8626efa8c2032e4a622e1cc194ef32b900c10d88e05078e7ad9411f23d08",  # eu-ai-act-compliance
+        "61c9941b93e662943078a92455167a76f5d814702247312dec9f5c3e62c0283a",  # permissive
+        "85478ec399a44851375b21c22212bb34569fa9086b5e55a8afdaa1cd72fa3828",  # permissive
+    }
+)
 
 
 class PolicyError(RuntimeError):
@@ -94,7 +141,7 @@ class PolicyManager:
 
         def _copy_payload(name: str, payload: str) -> None:
             destination = self.policy_dir / name
-            if not destination.exists():
+            if not destination.exists() or _is_superseded_template(destination):
                 destination.write_text(payload, encoding="utf-8")
 
         # Bundled resources inside the package
@@ -133,7 +180,16 @@ class PolicyManager:
         if errors:
             joined = "\n".join(errors)
             raise PolicyError(f"Policy '{name}' is invalid:\n{joined}")
-        return Policy(name=name, data=data, path=path)
+        return Policy(name=name, data=_with_canonical_keys(data), path=path)
+
+    def load_policy_file(self, path: Path) -> dict[str, object]:
+        """Read a policy that is not in the policy folder, with the same checks as ``load_policy``."""
+        data = self.read_policy_file(path)
+        errors = self.validate_policy(data)
+        if errors:
+            joined = "\n".join(errors)
+            raise PolicyError(f"Policy file '{path}' is invalid:\n{joined}")
+        return _with_canonical_keys(data)
 
     def save_policy(self, name: str, data: dict[str, object]) -> Path:
         errors = self.validate_policy(data)
@@ -144,6 +200,11 @@ class PolicyManager:
         return path
 
     def delete_policy(self, name: str) -> None:
+        if name == self.active_policy():
+            raise PolicyError(
+                f"Policy '{name}' is the active policy. Scans would run without a policy if it were deleted. "
+                "Apply another policy first with 'lcc policy apply NAME'."
+            )
         path = self._policy_path(name)
         if path.exists():
             path.unlink()
@@ -189,7 +250,13 @@ class PolicyManager:
                 if not isinstance(context_data, dict):
                     errors.append(f"Context '{context_name}' must be a mapping.")
                     continue
-                for key in ("allow", "deny", "review"):
+                for key in context_data:
+                    if key not in _CONTEXT_KEYS and not str(key).startswith("x-"):
+                        errors.append(
+                            f"Context '{context_name}' has an unknown key '{key}', which would be ignored. "
+                            f"Known keys: {', '.join(sorted(_CONTEXT_KEYS))}. Start your own keys with 'x-'."
+                        )
+                for key in (*_LIST_KEYS, *_LIST_KEY_ALIASES):
                     value = context_data.get(key, [])
                     if value and not isinstance(value, list):
                         errors.append(f"Context '{context_name}' key '{key}' must be a list when present.")
@@ -206,6 +273,8 @@ class PolicyManager:
                         f"Context '{context_name}' dual_license_preference must be one of "
                         "'most_permissive', 'avoid_copyleft', 'prefer_order'."
                     )
+                if context_data.get("dual_license_mode", "choose") not in {"choose", "all"}:
+                    errors.append(f"Context '{context_name}' dual_license_mode must be 'choose' or 'all'.")
                 if preference == "prefer_order":
                     order = context_data.get("preferred_order")
                     if not isinstance(order, list) or not order:
@@ -213,6 +282,12 @@ class PolicyManager:
                             f"Context '{context_name}' must define non-empty 'preferred_order' when using "
                             "'prefer_order' preference."
                         )
+            default_context = data.get("default_context")
+            if default_context and default_context not in contexts:
+                errors.append(f"default_context '{default_context}' is not defined under 'contexts'.")
+        for key in (*_LIST_KEYS, *_LIST_KEY_ALIASES):
+            if key in data:
+                errors.append(f"'{key}' must be inside a context under 'contexts'. At the top level it has no effect.")
         return errors
 
     def active_policy(self) -> str | None:
@@ -257,15 +332,33 @@ class PolicyManager:
 
     def _read_policy(self, path: Path) -> dict[str, object]:
         content = path.read_text(encoding="utf-8")
-        if path.suffix in {".yml", ".yaml"} and yaml:
-            return yaml.safe_load(content) or {}
-        return json.loads(content)
+        try:
+            if path.suffix in {".yml", ".yaml"} and yaml:
+                return yaml.safe_load(content) or {}
+            return json.loads(content)
+        except Exception as exc:  # yaml.YAMLError or ValueError; yaml is an optional import
+            raise PolicyError(f"Policy file '{path}' could not be read: {exc}") from exc
 
     def _write_policy(self, path: Path, data: dict[str, object]) -> None:
         if path.suffix in {".yml", ".yaml"} and yaml:
             path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
         else:
             path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def resolve_context(policy: dict[str, Any], context: str | None) -> str:
+    """Return the context to evaluate. An unknown name is an error, never a fallback."""
+    contexts = policy.get("contexts") or {}
+    if context:
+        if context not in contexts:
+            raise PolicyError(f"Unknown policy context '{context}'. Available contexts: {', '.join(map(str, contexts))}.")
+        return context
+    default_context = policy.get("default_context")
+    if default_context:
+        if default_context not in contexts:
+            raise PolicyError(f"default_context '{default_context}' is not defined in the policy.")
+        return str(default_context)
+    return str(next(iter(contexts)))
 
 
 def evaluate_policy(
@@ -283,10 +376,12 @@ def evaluate_policy(
     policy:
         Loaded policy document.
     licenses:
-        Iterable of SPDX expressions or license identifiers discovered for a component.
+        SPDX expressions or license identifiers discovered for a component. Each item
+        is separate evidence, so every one of them has to be acceptable. Only an ``OR``
+        inside one expression offers a choice.
     context:
         Usage context (e.g. "internal", "saas", "distribution"). When omitted the first
-        context defined by the policy is used.
+        context defined by the policy is used. An unknown context raises ``PolicyError``.
     component_name:
         Optional component identifier used when checking overrides.
     """
@@ -295,13 +390,7 @@ def evaluate_policy(
     if not contexts:
         return PolicyDecision(status="pass", context=context or "default", chosen_license=None)
 
-    if context and context in contexts:
-        context_name = context
-    else:
-        raw_default = policy.get("default_context")
-        context_name = str(raw_default) if raw_default else ""
-        if not context_name or context_name not in contexts:
-            context_name = next(iter(contexts.keys()))
+    context_name = resolve_context(policy, context)
     context_data: dict[str, Any] = contexts.get(context_name, {}) if isinstance(contexts, dict) else {}
 
     overrides = context_data.get("overrides", {}) if isinstance(context_data, dict) else {}
@@ -317,61 +406,28 @@ def evaluate_policy(
             override="component",
         )
 
-    expressions = [license_expression for license_expression in licenses if license_expression]
-    expanded = _expand_licenses(expressions)
-    if not expanded:
-        expanded = ["UNKNOWN"]
-    allow_patterns = _ensure_list(context_data.get("allow"))
-    deny_patterns = _ensure_list(context_data.get("deny"))
-    review_patterns = _ensure_list(context_data.get("review"))
-    deny_reasons = _ensure_mapping(context_data.get("deny_reasons"))
-    review_reasons = _ensure_mapping(context_data.get("review_reasons"))
-    preference = str(context_data.get("dual_license_preference", "most_permissive"))
-    preferred_order = _ensure_list(context_data.get("preferred_order"))
+    rules = _Rules.from_context(context_data)
+    expressions = list(dict.fromkeys(item.strip() for item in licenses if item and item.strip())) or ["UNKNOWN"]
+    verdicts = [_judge(expression, rules) for expression in expressions]
 
-    # Determine disposition for every candidate
+    severity = max(verdict.severity for verdict in verdicts)
+    status = {"deny": "violation", "review": "warning"}.get(severity.disposition, "pass")
     alternatives: list[PolicyAlternative] = []
-    status = "pass"
-    reasons: list[str] = []
-    allowed_candidates: list[str] = []
-
-    for candidate in expanded:
-        disposition = _classify_candidate(candidate, allow_patterns, deny_patterns, review_patterns)
-        reason = None
-        if disposition == "deny":
-            status = "violation"
-            reason = deny_reasons.get(candidate) or _match_reason(candidate, deny_reasons)
-            if reason:
-                reasons.append(reason)
-            else:
-                reasons.append(f"{candidate} denied by policy.")
-        elif disposition == "review":
-            if status != "violation":
-                status = "warning"
-            reason = review_reasons.get(candidate) or _match_reason(candidate, review_reasons)
-            if reason:
-                reasons.append(reason)
-            else:
-                reasons.append(f"{candidate} requires manual review.")
-        alternatives.append(PolicyAlternative(license=candidate, disposition=disposition, reason=reason))
-        if disposition != "deny":
-            allowed_candidates.append(candidate)
-
+    for verdict in verdicts:
+        alternatives.extend(item for item in verdict.alternatives if item not in alternatives)
+    reasons = list(dict.fromkeys(reason for verdict in verdicts for reason in verdict.reasons))
     if status == "pass":
         reasons.append("All discovered licenses are permitted.")
 
-    chosen_license, selection_reason = _choose_license(allowed_candidates, preference, preferred_order)
+    usable = list(dict.fromkeys(verdict.chosen for verdict in verdicts if verdict.severity.disposition != "deny"))
+    chosen_license, selection_reason = _choose_license(usable, rules.preference, rules.preferred_order)
     if selection_reason:
         reasons.append(selection_reason)
-
-    # If all candidates denied fallback to first for reporting context
-    if not chosen_license and expanded:
-        chosen_license = expanded[0]
 
     return PolicyDecision(
         status=status,
         context=context_name,
-        chosen_license=chosen_license,
+        chosen_license=chosen_license or verdicts[0].chosen,
         reasons=reasons,
         alternatives=alternatives,
         disclaimer=str(policy.get("disclaimer")) if policy.get("disclaimer") is not None else None,
@@ -395,86 +451,183 @@ def _ensure_mapping(value: object) -> dict[str, str]:
     return {}
 
 
-def _expand_licenses(expressions: Sequence[str]) -> list[str]:
-    expanded: list[str] = []
-    for expression in expressions:
-        expanded.extend(_split_expression(expression))
-    result: list[str] = []
-    seen = set()
-    for license_id in expanded:
-        if license_id not in seen:
-            seen.add(license_id)
-            result.append(license_id)
-    return result
+def _is_superseded_template(path: Path) -> bool:
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return hashlib.sha256(content.encode("utf-8")).hexdigest() in _SUPERSEDED_TEMPLATES
 
 
-def _split_expression(expression: str) -> list[str]:
-    expression = expression.strip().strip("()")
-    if not expression:
-        return []
-
-    parts: list[str] = []
-    buffer: list[str] = []
-    depth = 0
-    index = 0
-    while index < len(expression):
-        token = expression[index]
-        if token == "(":
-            depth += 1
-            buffer.append(token)
-            index += 1
-            continue
-        if token == ")":
-            depth = max(0, depth - 1)
-            buffer.append(token)
-            index += 1
-            continue
-        if depth == 0 and expression.startswith(" OR ", index):
-            part = "".join(buffer).strip().strip("()")
-            if part:
-                parts.append(part)
-            buffer = []
-            index += 4
-            continue
-        buffer.append(token)
-        index += 1
-
-    trailing = "".join(buffer).strip().strip("()")
-    if trailing:
-        parts.append(trailing)
-
-    if not parts:
-        return [expression]
-    return [part for part in parts if part]
+def _context_list(context_data: dict[str, Any], key: str) -> list[str]:
+    """Read a list such as ``deny``, together with its older spelling ``denied``."""
+    values = _ensure_list(context_data.get(key))
+    for alias, canonical in _LIST_KEY_ALIASES.items():
+        if canonical == key:
+            values.extend(item for item in _ensure_list(context_data.get(alias)) if item not in values)
+    return values
 
 
-def _classify_candidate(
-    license_id: str,
-    allow_patterns: Sequence[str],
-    deny_patterns: Sequence[str],
-    review_patterns: Sequence[str],
-) -> str:
-    if _matches_any(license_id, deny_patterns):
-        return "deny"
-    if _matches_any(license_id, allow_patterns):
-        return "allow"
-    if _matches_any(license_id, review_patterns):
-        return "review"
-    if allow_patterns:
-        # When allow-list is defined anything outside falls back to review.
-        return "review"
-    return "unknown"
+def _with_canonical_keys(data: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a policy that only uses ``allow``, ``deny`` and ``review``."""
+    contexts = {}
+    for name, context_data in data["contexts"].items():
+        canonical = {key: value for key, value in context_data.items() if key not in _LIST_KEY_ALIASES}
+        for alias, key in _LIST_KEY_ALIASES.items():
+            if alias in context_data:
+                canonical[key] = _context_list(context_data, key)
+        contexts[name] = canonical
+    return {**data, "contexts": contexts}
 
 
-def _matches_any(value: str, patterns: Sequence[str]) -> bool:
-    return any(fnmatch.fnmatchcase(value, pattern) for pattern in patterns)
+@dataclass(frozen=True, order=True)
+class _Severity:
+    rank: int
+    disposition: str
+
+
+_ALLOW = _Severity(0, "allow")
+_UNLISTED = _Severity(1, "unknown")
+_REVIEW = _Severity(2, "review")
+_DENY = _Severity(3, "deny")
+
+
+@dataclass(frozen=True)
+class _Verdict:
+    severity: _Severity
+    chosen: str
+    alternatives: tuple[PolicyAlternative, ...]
+    reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _Rules:
+    allow: list[str]
+    deny: list[str]
+    review: list[str]
+    deny_reasons: dict[str, str]
+    review_reasons: dict[str, str]
+    preference: str
+    preferred_order: list[str]
+    may_choose: bool
+
+    @classmethod
+    def from_context(cls, context_data: dict[str, Any]) -> _Rules:
+        return cls(
+            allow=_context_list(context_data, "allow"),
+            deny=_context_list(context_data, "deny"),
+            review=_context_list(context_data, "review"),
+            deny_reasons=_ensure_mapping(context_data.get("deny_reasons")),
+            review_reasons=_ensure_mapping(context_data.get("review_reasons")),
+            preference=str(context_data.get("dual_license_preference", "most_permissive")),
+            preferred_order=_ensure_list(context_data.get("preferred_order")),
+            may_choose=context_data.get("dual_license_mode", "choose") != "all",
+        )
+
+    def classify(self, name: str) -> _Severity:
+        if first_match(name, self.deny):
+            return _DENY
+        # The wider match gives way to an allow entry that names this exact license,
+        # for example deny GPL-2.0 with allow GPL-2.0-or-later.
+        named = [pattern for pattern in self.allow if "*" not in pattern]
+        if first_match(name, self.deny, match_family=True) and not first_match(name, named):
+            return _DENY
+        if is_unresolved(name):
+            return _REVIEW
+        if first_match(name, self.allow):
+            return _ALLOW
+        if first_match(name, self.review, match_family=True):
+            return _REVIEW
+        # When an allow list is defined, anything outside it falls back to review.
+        return _REVIEW if self.allow else _UNLISTED
+
+
+def _judge(text: str, rules: _Rules) -> _Verdict:
+    """Judge one license expression."""
+    try:
+        return _judge_expression(parse_expression(text), rules)
+    except ExpressionError:
+        return _judge_free_text(text, rules)
+
+
+def _judge_expression(expression: Expression, rules: _Rules) -> _Verdict:
+    if isinstance(expression, License):
+        return _judge_license(expression, rules)
+    verdicts = [_judge_expression(term, rules) for term in expression.terms]
+    alternatives = tuple(item for verdict in verdicts for item in verdict.alternatives)
+    if expression.operator == "AND" or not rules.may_choose:
+        worst = max(verdict.severity for verdict in verdicts)
+        return _Verdict(
+            worst,
+            f" {expression.operator} ".join(
+                f"({verdict.chosen})" if isinstance(term, Compound) and " " in verdict.chosen else verdict.chosen
+                for term, verdict in zip(expression.terms, verdicts, strict=True)
+            ),
+            alternatives,
+            tuple(reason for verdict in verdicts for reason in verdict.reasons),
+        )
+    best = min(verdict.severity for verdict in verdicts)
+    candidates = {verdict.chosen: verdict for verdict in verdicts if verdict.severity == best}
+    chosen, _ = _choose_license(list(candidates), rules.preference, rules.preferred_order)
+    verdict = candidates[chosen or next(iter(candidates))]
+    reasons = verdict.reasons
+    if best != _DENY:
+        reasons = (f"Chose {verdict.chosen} from '{expression}'.", *reasons)
+    return _Verdict(best, verdict.chosen, alternatives, reasons)
+
+
+def _judge_license(license_: License, rules: _Rules) -> _Verdict:
+    name = str(license_)
+    severity = rules.classify(license_.name)
+    if license_.exception:
+        # An exception adds to the license it is attached to. A rule that names
+        # both parts wins; otherwise the license decides, if the exception is real.
+        if first_match(name, _naming_an_exception(rules.deny)):
+            severity = _DENY
+        elif first_match(name, _naming_an_exception(rules.allow)):
+            severity = _ALLOW
+        elif severity < _REVIEW and not is_known_exception(license_.exception):
+            reason = f"{license_.exception} is not a known SPDX exception. {name} requires manual review."
+            return _Verdict(_REVIEW, name, (PolicyAlternative(name, "review", reason),), (reason,))
+    return _leaf_verdict(name, license_.name, severity, rules)
+
+
+def _naming_an_exception(patterns: list[str]) -> list[str]:
+    return [pattern for pattern in patterns if " with " in pattern.lower()]
+
+
+def _judge_free_text(text: str, rules: _Rules) -> _Verdict:
+    """Judge text that is not an SPDX expression, such as ``MIT License``.
+
+    It can be denied for any license it seems to name. It is only allowed by a
+    pattern that matches the whole text, and only when it names a single license.
+    """
+    denied = next((word for word in words(text) if first_match(word, rules.deny, match_family=True)), None)
+    if denied:
+        return _leaf_verdict(text, denied, _DENY, rules)
+    severity = rules.classify(text)
+    if severity < _REVIEW and may_be_compound(text) and text not in rules.allow:
+        severity = _REVIEW
+    return _leaf_verdict(text, text, severity, rules)
+
+
+def _leaf_verdict(name: str, rule_name: str, severity: _Severity, rules: _Rules) -> _Verdict:
+    reason = None
+    if severity == _DENY:
+        reason = _match_reason(rule_name, rules.deny_reasons) or f"{name} denied by policy."
+    elif severity == _REVIEW:
+        reason = _match_reason(rule_name, rules.review_reasons) or f"{name} requires manual review."
+    return _Verdict(
+        severity,
+        name,
+        (PolicyAlternative(license=name, disposition=severity.disposition, reason=reason),),
+        (reason,) if reason else (),
+    )
 
 
 def _match_reason(license_id: str, reasons: dict[str, str]) -> str | None:
-    for pattern, message in reasons.items():
-        if fnmatch.fnmatchcase(license_id, pattern):
-            return message
-    return None
+    pattern = first_match(license_id, reasons, match_family=True)
+    return reasons[pattern] if pattern is not None else None
 
 
 def _choose_license(
@@ -490,7 +643,7 @@ def _choose_license(
     if preference == "prefer_order" and preferred_order:
         for pattern in preferred_order:
             for candidate in candidates:
-                if fnmatch.fnmatchcase(candidate, pattern):
+                if first_match(candidate, [pattern]):
                     return candidate, f"Preferred order matched {pattern}."
 
     if preference == "avoid_copyleft":
