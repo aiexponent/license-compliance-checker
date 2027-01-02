@@ -18,13 +18,25 @@ Go ecosystem detector implementation.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+import os
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
-from lcc.detection.base import Detector
+from lcc.detection.base import LONGEST_PATH, Detector
 from lcc.models import Component, ComponentType
+from lcc.resolution.assets import NO_REGISTRY_KEY, PROJECT_KEY
 
-ModuleSpec = tuple[str, str | None, dict[str, object]]
+# Name, version and details. A version of None with a "replace" entry is a folder on disk.
+ModuleSpec = tuple[str, str | None, dict[str, Any]]
+# Keyword, words and comment.
+Statement = tuple[str, list[str], str]
+Replacements = dict[tuple[str, str | None], list[str]]
+
+_WORK_WORDS = frozenset({"go", "toolchain", "godebug", "use", "replace"})
+_MOD_WORDS = frozenset({"module", "go", "toolchain", "godebug", "require", "replace", "exclude", "retract", "tool", "ignore"})
+# Lists of older tools that LCC does not read.
+_UNREAD = ("Gopkg.lock", "Gopkg.toml", "glide.lock", "glide.yaml")
 
 
 class GoDetector(Detector):
@@ -34,187 +46,157 @@ class GoDetector(Detector):
 
     def __init__(self) -> None:
         super().__init__(name="go")
+        self.root = Path()
 
-    def supports(self, project_root: Path) -> bool:  # pragma: no cover - simple predicate
-        return (project_root / "go.mod").exists()
+    def supports(self, project_root: Path) -> bool:
+        return bool(self._find(project_root, ".mod") or self._find(project_root, ".sum") or self.find(project_root, "go.work", "modules.txt", *_UNREAD))
+
+    def _find(self, project_root: Path, ending: str) -> list[Path]:
+        """go.mod and go.sum files, also those with another name for "-modfile". Such a pair has the same name."""
+        partner = {".mod": ".sum", ".sum": ".mod"}[ending]
+        return [path for path in self.find(project_root, f"*{ending}") if path.stem == "go" or path.with_suffix(partner).is_file()]
 
     def discover(self, project_root: Path) -> Sequence[Component]:
-        registry: dict[tuple[str, str], Component] = {}
+        self.root = project_root
+        components: dict[tuple[str, str, Path | None], Component] = {}
+        manifests = self._find(project_root, ".mod")
+        folders = {path.parent for path in manifests if path.name == "go.mod"}
 
-        def register(name: str, version: str | None, metadata: dict[str, object]) -> None:
-            normalized_version = version or "*"
-            key = (name, normalized_version)
-            if key not in registry:
-                registry[key] = Component(
-                    type=ComponentType.GO,
-                    name=name,
-                    version=normalized_version,
-                    metadata={"sources": []},
-                )
-                registry[key].metadata["project_root"] = str(project_root)
-            metadata_copy = dict(metadata)
-            source = metadata_copy.pop("source", "go.mod")
-            entry = {"source": source}
-            entry.update(metadata_copy)
-            entry["project_root"] = str(project_root)
-            registry[key].metadata["sources"].append(entry)
+        def register(path: Path, modules: Iterable[ModuleSpec], **details: Any) -> None:
+            for name, version, metadata in modules:
+                folder = metadata.get("replaced_by_folder")
+                place = Path(os.path.normpath(path.parent / folder)) if folder else None
+                key = (name, version or "*", place)
+                if key not in components:
+                    components[key] = Component(
+                        type=ComponentType.GO,
+                        name=name,
+                        version=version or "*",
+                        metadata={"sources": [], "project_root": str(project_root)},
+                    )
+                if place:
+                    components[key].metadata.update({NO_REGISTRY_KEY: True, "version_spec": folder})
+                if place in folders:
+                    # Another module of this project. The license file beside its go.mod counts for it.
+                    components[key].metadata[PROJECT_KEY] = True
+                    components[key].path = (place / "go.mod").relative_to(project_root)
+                source = path.relative_to(project_root).as_posix()
+                components[key].metadata["sources"].append({"source": source, **metadata, **details, "project_root": str(project_root)})
 
-        go_mod_path = project_root / "go.mod"
-        if go_mod_path.exists():
-            for name, version, metadata in self._parse_go_mod(go_mod_path):
-                register(name, version, metadata)
+        # A go.work file replaces modules for every go.mod below it.
+        works = {path.parent: self._statements(path, _WORK_WORDS) for path in self.find(project_root, "go.work")}
+        for path in manifests:
+            statements = self._statements(path, _MOD_WORDS)
+            above = next((folder for folder in path.parents if folder in works), None)
+            work = _replacements(works[above], os.path.relpath(above, path.parent)) if above else {}
+            prefix = path.parent.relative_to(project_root).as_posix()
+            modules = _modules(statements, {**_replacements(statements), **work})
+            register(path, modules, **({"module_prefix": prefix} if prefix != "." else {}))
+        for path in self._find(project_root, ".sum"):
+            register(path, _checksums(self.read_text(path, errors="replace") or ""))
+        for path in self.find(project_root, "modules.txt"):
+            if path.parent.name == "vendor":
+                register(path, _vendored(self.read_text(path, errors="replace") or ""))
+        self.report_unread_files(project_root, *_UNREAD, read=folders)
 
-        go_sum_path = project_root / "go.sum"
-        if go_sum_path.exists():
-            for name, version, metadata in self._parse_go_sum(go_sum_path):
-                register(name, version, metadata)
-
-        vendor_modules = project_root / "vendor" / "modules.txt"
-        if vendor_modules.exists():
-            for name, version, metadata in self._parse_vendor_modules(vendor_modules):
-                register(name, version, metadata)
-
-        go_work_path = project_root / "go.work"
-        if go_work_path.exists():
-            for module_dir in self._parse_go_work(go_work_path):
-                nested_mod = project_root / module_dir / "go.mod"
-                if nested_mod.exists():
-                    for name, version, metadata in self._parse_go_mod(nested_mod, str(module_dir)):
-                        register(name, version, metadata)
-
-        # Assign dependency depth metadata to all components
-        for component in registry.values():
-            # Go already tracks indirect via metadata["indirect"]
-            # Check if any source entry has indirect=True
-            is_indirect = False
-            for source_entry in component.metadata.get("sources", []):
-                if source_entry.get("indirect"):
-                    is_indirect = True
-                    break
-            is_direct = not is_indirect
+        for component in components.values():
+            is_direct = not any(source.get("indirect") for source in component.metadata["sources"])
             component.metadata["is_direct"] = is_direct
             component.metadata["dependency_depth"] = 0 if is_direct else 1
             component.metadata["parent_packages"] = []
             component.metadata["dependency_source"] = "manifest"  # go.mod is both manifest and lock
 
-        return list(registry.values())
+        return list(components.values())
 
-    # -------------------------
-    # Parsers
-    # -------------------------
-
-    def _parse_go_mod(self, path: Path, module_prefix: str | None = None) -> Iterable[ModuleSpec]:
-        lines = path.read_text(encoding="utf-8").splitlines()
-        results: list[ModuleSpec] = []
-        replace_map: dict[str, tuple[str, str | None]] = {}
-        current_block: str | None = None
-        for raw_line in lines:
-            line = raw_line.strip()
-            if not line or line.startswith("//"):
+    def _statements(self, path: Path, known: frozenset[str]) -> list[Statement]:
+        """The statements of a go.mod or go.work file. One that Go does not have is a problem."""
+        statements = []
+        for number, kind, words, comment in _statements(self.read_text(path, errors="replace") or ""):
+            if kind in known:
+                statements.append((kind, words, comment))
+            else:
+                self.report_line(path, number, " ".join([kind, *words]))
+        for kind, words, _ in statements:
+            if kind != "use" or not words:
                 continue
-            if line.startswith("require ("):
-                current_block = "require"
+            if len(words[0]) > LONGEST_PATH:
+                self.report_problem(path, f"it uses a folder with a very long name: {words[0][:100]}")
                 continue
-            if line.startswith("replace ("):
-                current_block = "replace"
-                continue
-            if line == ")":
-                current_block = None
-                continue
-            if line.startswith("require "):
-                results.extend(self._parse_require_clause(line[len("require ") :], replace_map, module_prefix, path))
-            elif line.startswith("replace "):
-                from_module, _, rest = line[len("replace ") :].partition("=>")
-                from_module = from_module.strip()
-                target_parts = rest.strip().split()
-                if len(target_parts) == 1:
-                    replace_map[from_module] = (target_parts[0], None)
-                elif len(target_parts) >= 2:
-                    replace_map[from_module] = (target_parts[0], target_parts[1])
-            elif current_block == "require":
-                results.extend(self._parse_require_clause(line, replace_map, module_prefix, path))
-            elif current_block == "replace":
-                from_module, _, rest = line.partition("=>")
-                from_module = from_module.strip()
-                target_parts = rest.strip().split()
-                if len(target_parts) == 1:
-                    replace_map[from_module] = (target_parts[0], None)
-                elif len(target_parts) >= 2:
-                    replace_map[from_module] = (target_parts[0], target_parts[1])
+            folder = Path(os.path.normpath(path.parent / words[0]))
+            if folder != self.root and self.root not in folder.parents:
+                self.report_problem(path, f"it uses {words[0]}, which is outside the scanned folder")
+            elif not os.path.isfile(folder / "go.mod"):
+                self.report_problem(path, f"it uses {words[0]}, which has no go.mod")
+        return statements
 
-        # Apply replace map metadata
-        adjusted_results: list[ModuleSpec] = []
-        for name, version, meta in results:
-            key = name if not module_prefix else f"{module_prefix}/{name}"
-            replacement = replace_map.get(name) or replace_map.get(key)
-            if replacement:
-                target, target_version = replacement
-                meta = dict(meta)
-                meta["replace"] = {"module": target, "version": target_version}
-                if target_version:
-                    adjusted_results.append((target, target_version, meta))
-                    continue
-            adjusted_results.append((name, version, meta))
-        return adjusted_results
 
-    def _parse_require_clause(
-        self,
-        clause: str,
-        replace_map: dict[str, tuple[str, str | None]],
-        module_prefix: str | None,
-        path: Path,
-    ) -> Iterable[ModuleSpec]:
-        parts = clause.split()
-        if not parts:
-            return []
-        name = parts[0]
-        version = parts[1] if len(parts) >= 2 else None
-        metadata: dict[str, object] = {"source": str(path.name)}
-        if len(parts) > 2 and parts[2] == "//" and "indirect" in parts[3:]:
-            metadata["indirect"] = True
-        if module_prefix:
-            metadata["module_prefix"] = module_prefix
-        return [(name, version, metadata)]
+def _statements(text: str) -> Iterator[tuple[int, str, list[str], str]]:
+    """Every statement as its line, keyword, words and comment. A block repeats the keyword for each line."""
+    block = ""
+    for number, raw in enumerate(text.splitlines(), start=1):
+        line, _, comment = raw.partition("//")
+        words = [word.strip("\"`") for word in line.split()]
+        if words and block and words[0] == ")":
+            block = ""
+        elif block and words:
+            yield number, block, words, comment
+        elif len(words) > 1 and words[1] == "(":
+            block = words[0]
+        elif words and words[0].endswith("("):
+            block = words[0][:-1]
+        elif words:
+            yield number, words[0], words[1:], comment
 
-    def _parse_go_sum(self, path: Path) -> Iterable[ModuleSpec]:
-        results: dict[tuple[str, str], dict[str, object]] = {}
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if not line or line.startswith("#"):
-                continue
-            parts = line.split()
-            if len(parts) < 2:
-                continue
-            module, version = parts[0], parts[1]
-            if version.endswith("/go.mod"):
-                version = version.replace("/go.mod", "")
-            metadata = results.setdefault((module, version), {"source": "go.sum"})
-            metadata["checksum"] = parts[2] if len(parts) > 2 else None
-        return [(name, version, meta) for (name, version), meta in results.items()]
 
-    def _parse_vendor_modules(self, path: Path) -> Iterable[ModuleSpec]:
-        results: list[ModuleSpec] = []
-        current_index: int | None = None
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if line.startswith("# "):
-                parts = line[2:].split()
-                if len(parts) >= 2:
-                    module = parts[0]
-                    version = parts[1]
-                    metadata: dict[str, object] = {"source": "vendor/modules.txt", "vendor": True}
-                    results.append((module, version, metadata))
-                    current_index = len(results) - 1
-            elif current_index is not None and line.strip().startswith("## explicit"):
-                mod_name, mod_ver, mod_meta = results[current_index]
-                mod_meta = dict(mod_meta)
-                mod_meta["explicit"] = True
-                results[current_index] = (mod_name, mod_ver, mod_meta)
-        return results
+def _replacements(statements: list[Statement], folder: str = "") -> Replacements:
+    """What each module is replaced by, for one version or for all. ``folder`` is where a path on disk starts."""
+    found: Replacements = {}
+    for kind, words, _ in statements:
+        if kind == "replace" and "=>" in words:
+            place = words.index("=>")
+            target = words[place + 1 :]
+            found[(words[0], words[1] if place > 1 else None)] = [os.path.join(folder, *target)] if len(target) == 1 else target
+    return found
 
-    def _parse_go_work(self, path: Path) -> Iterable[Path]:
-        results: list[Path] = []
-        for line in path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line.startswith("use "):
-                _, _, target = line.partition("use ")
-                results.append(Path(target.strip().strip('"')))
-        return results
+
+def _modules(statements: list[Statement], replaced: Replacements) -> Iterator[ModuleSpec]:
+    """The modules that a go.mod requires, after the ``replace`` statements."""
+    for kind, words, comment in statements:
+        if kind != "require" or not words:
+            continue
+        name, version = words[0], words[1] if len(words) > 1 else None
+        metadata = {"indirect": True} if "indirect" in comment.split() else {}
+        yield _after_replace(name, version, replaced.get((name, version)) or replaced.get((name, None)), metadata)
+
+
+def _after_replace(name: str, version: str | None, target: list[str] | None, metadata: dict[str, Any]) -> ModuleSpec:
+    if not target:
+        return name, version, metadata
+    metadata["replace"] = {"module": target[0], "version": target[1] if len(target) > 1 else None}
+    if len(target) > 1:
+        return target[0], target[1], metadata
+    return name, None, {**metadata, "replaced_by_folder": target[0]}
+
+
+def _checksums(text: str) -> Iterator[ModuleSpec]:
+    found: dict[tuple[str, str], dict[str, Any]] = {}
+    for line in text.splitlines():
+        words = line.split()
+        if len(words) >= 2 and not line.startswith("#"):
+            found.setdefault((words[0], words[1].removesuffix("/go.mod")), {})["checksum"] = words[2] if len(words) > 2 else None
+    for (name, version), metadata in found.items():
+        yield name, version, metadata
+
+
+def _vendored(text: str) -> Iterator[ModuleSpec]:
+    """Lines such as ``# name v1.0.0``, ``# name v1.0.0 => other v2.0.0`` and ``# name => ./folder``."""
+    lines = text.splitlines()
+    for line, following in zip(lines, [*lines[1:], ""], strict=False):
+        words = line[2:].split() if line.startswith("# ") else []
+        if len(words) < 2:
+            continue
+        metadata: dict[str, Any] = {"vendor": True}
+        if following.strip().startswith("## explicit"):
+            metadata["explicit"] = True
+        target = words[words.index("=>") + 1 :] if "=>" in words else None
+        yield _after_replace(words[0], words[1] if words[1] != "=>" else None, target, metadata)

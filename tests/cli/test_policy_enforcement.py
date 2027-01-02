@@ -478,10 +478,30 @@ def test_names_from_the_pypi_resolver_are_denied(info):
     assert evaluate_policy(policy, [item.license_expression for item in evidence]).status == "violation"
 
 
+# A tag with one of these names does not identify the license, so the exit code is 2 without a violation too.
+UNREAD_TAGS = {
+    "UNLICENSED", "BSL", "Made-Up-1.0", "Some License", "Acme Research License", "MIT (GPL compatible)",
+    "MIT, compatible with the GPLv3", "Licensed under GPL-3.0",
+}  # fmt: skip
+
+
 @pytest.mark.parametrize("name", ["UNLICENSED", "LicenseRef-Commercial", "BSL", "Made-Up-1.0", "Some License"])
 def test_unknown_name_is_a_warning_when_there_is_only_a_deny_list(project, name):
     project.license(name)
     project.write("p.yml", rules("deny: [SSPL-1.0]"))
+    assert project.scan("p.yml") == (2 if name in UNREAD_TAGS else 0, "warning")
+
+
+@pytest.mark.parametrize(
+    ("text", "denied"),
+    [
+        ("GNU GENERAL PUBLIC LICENSE\n", "GPL-3.0"),
+        ("SPDX-License-Identifier: SSPL\n", "SSPL-1.0"),
+    ],
+)
+def test_name_without_a_version_is_a_warning_when_a_version_is_denied(project, text, denied):
+    project.write("LICENSE", text)
+    project.write("p.yml", rules(f"allow: ['*']\ndeny: [{denied}]"))
     assert project.scan("p.yml") == (0, "warning")
 
 
@@ -490,13 +510,12 @@ def test_unknown_name_is_a_warning_when_there_is_only_a_deny_list(project, name)
     [
         ("GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n", "GPL-3.0"),
         ("Creative Commons Attribution-NonCommercial 4.0 International\n", "CC-BY-NC-4.0"),
-        ("SPDX-License-Identifier: SSPL\n", "SSPL-1.0"),
     ],
 )
-def test_name_without_a_version_is_a_warning_when_a_version_is_denied(project, text, denied):
+def test_license_title_with_its_version_is_denied(project, text, denied):
     project.write("LICENSE", text)
     project.write("p.yml", rules(f"allow: ['*']\ndeny: [{denied}]"))
-    assert project.scan("p.yml") == (0, "warning")
+    assert project.scan("p.yml") == (2, "violation")
 
 
 @pytest.mark.parametrize("name", ["MIT", "Zlib", "GPLv2", "GPL-2.0+", "LicenseRef-llama-3.1", "MIT AND Zlib", "GPL"])
@@ -557,7 +576,7 @@ def test_other_names_are_denied(project, name, denied, allow):
 def test_name_that_can_be_the_denied_license_is_a_warning(project, name, denied, allow):
     project.license(name)
     project.write("p.yml", rules(f"{allow}deny: [{denied}]"))
-    assert project.scan("p.yml") == (0, "warning")
+    assert project.scan("p.yml") == (2 if name in UNREAD_TAGS else 0, "warning")
 
 
 def test_compatible_hides_only_the_license_before_it():
@@ -675,7 +694,7 @@ def test_denied_exception_does_not_match_other_licenses(project, name):
 def test_review_beats_allow(project, name, body, expected):
     project.license(name)
     project.write("p.yml", rules(body))
-    assert project.scan("p.yml") == (0, expected)
+    assert project.scan("p.yml") == (2 if name in UNREAD_TAGS else 0, expected)
 
 
 @pytest.mark.parametrize(
@@ -1008,7 +1027,7 @@ def test_policy_file_can_still_be_given_as_a_path(project, supplied):
 def test_deep_nesting_does_not_stop_the_scan(project):
     project.write("p.yml", rules("allow: [MIT]\ndeny: [SSPL-1.0]"))
     project.license("(" * 400 + "MIT" + ")" * 400)
-    assert project.scan("p.yml") == (0, "warning")
+    assert project.scan("p.yml") == (2, "warning")
     project.license("(" * 400 + "SSPL-1.0" + ")" * 400)
     assert project.scan("p.yml") == (2, "violation")
 
@@ -1060,7 +1079,25 @@ def test_license_file_that_cannot_be_identified_holds_the_result(project, name):
 
 # --- READMEs ---------------------------------------------------------------
 
-MIT_TEXT = "MIT License\n\nPermission is hereby granted\n"
+MIT_TEXT = """MIT License
+
+Copyright (c) 2024 The Authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial
+portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO
+EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.
+"""
 UNCLEAR_README = {
     "research license": "# X\n\n## License\n\nThis software is under the Acme Research License. Non-commercial use only.\n",
     "name only": "# X\n\n## License\n\nThis software is under the Acme Research License. See LICENSE.\n",

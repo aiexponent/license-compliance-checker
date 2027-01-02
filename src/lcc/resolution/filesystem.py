@@ -13,210 +13,110 @@
 # limitations under the License.
 
 """
-Local filesystem resolver scanning license artefacts.
+Resolver that reads the license files and READMEs of a component.
 """
 
 from __future__ import annotations
 
-import fnmatch
-import io
+import codecs
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 from lcc.config import LCCConfig
 from lcc.models import Component, LicenseEvidence
-from lcc.policy.expression import without_compatible
+from lcc.resolution.assets import (
+    absolute_path,
+    is_project,
+    license_files,
+    readme_files,
+    relative_name,
+)
 from lcc.resolution.base import Resolver
-from lcc.resolution.readme import licenses_in_readme
+from lcc.resolution.license_text import identify, is_license, tags_in
+from lcc.resolution.readme import UNKNOWN, licenses_in_readme
 
-# License signatures, most specific first. Each is matched on word
-# boundaries so a short identifier (GPL) is not detected inside a longer one
-# (LGPL, AGPL), and full license names are preferred over bare abbreviations.
-_LICENSE_SIGNATURES: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"gnu affero general public license"), "AGPL"),
-    (re.compile(r"gnu lesser general public license"), "LGPL"),
-    (re.compile(r"gnu general public license"), "GPL"),
-    (re.compile(r"apache license"), "Apache-2.0"),
-    (re.compile(r"apache software license"), "Apache-2.0"),
-    (re.compile(r"\bmit license\b"), "MIT"),
-    (re.compile(r"bsd 3-clause|\bbsd-3-clause\b"), "BSD-3-Clause"),
-    (re.compile(r"bsd 2-clause|\bbsd-2-clause\b"), "BSD-2-Clause"),
-    (re.compile(r"mozilla public license"), "MPL-2.0"),
-    (re.compile(r"eclipse public license"), "EPL-2.0"),
-    (re.compile(r"creative commons"), "CC"),
-    (re.compile(r"\bisc license\b"), "ISC"),
-    (re.compile(r"\bthe unlicense\b|\bunlicense\b"), "Unlicense"),
-    (re.compile(r"\bagpl\b"), "AGPL"),
-    (re.compile(r"\blgpl\b"), "LGPL"),
-    (re.compile(r"\bgpl\b"), "GPL"),
-]
+# The license that the manifest of a project package declares. Detectors set it, None when there is none.
+DECLARED_KEY = "declared_license"
+DECLARED_CONFIDENCE = 0.65
+# A README can add a license or a term. It never proves a license.
+README_CONFIDENCE = 0.4
+UNKNOWN_CONFIDENCE = 0.2
 
-
-_INSTALLED_PACKAGES = frozenset({"node_modules", "site-packages"})
+_LICENSE_LIMIT = 1_000_000
 _README_LIMIT = 500_000
+_IN_FILE = re.compile(r"see\s+(?:the\s+)?(?:license|licence|file)\s+(?:file\s+)?in\s+(\S+)", re.IGNORECASE)
 
 
 class FileSystemResolver(Resolver):
     """
-    Scans local directories for common license artefacts.
+    Reads only the files that ``assets`` gives to a component.
     """
-
-    LICENSE_GLOBS = [
-        "LICENSE",
-        "LICENSE.*",
-        "LICENCE",
-        "COPYING*",
-        "NOTICE*",
-        "*.license",
-        "README*",
-    ]
 
     def __init__(self, config: LCCConfig) -> None:
         super().__init__(name="filesystem")
         self.config = config
 
     def resolve(self, component: Component) -> Iterable[LicenseEvidence]:
-        # A model referenced by Hub ID has no local files. The license files
-        # under its path belong to the project being scanned, so reading them
-        # would give the model the project's license (for example a gated
-        # model whose Hub lookup returned 401 showing as MIT).
-        if component.metadata.get("source") == "hub_api":
-            return []
-
-        root = self._resolve_root(component)
-        if root is None or not root.exists():
-            return []
-
-        ignore_patterns = self._load_gitignore(root)
+        files = license_files(component, self.config.exclude_patterns)
         evidences: list[LicenseEvidence] = []
-        for candidate in self._iter_license_files(root):
-            if self._ignored(candidate, root, ignore_patterns):
-                continue
-            is_readme = candidate.name.upper().startswith("README")
-            expression = self._detect_spdx_identifier(candidate, is_readme=is_readme)
-            expressions = [expression or "UNKNOWN"]
-            if is_readme:
-                # Most READMEs do not name a license. That says nothing about the license.
-                expressions = self._readme_licenses(candidate, root)
-                # "GPL" is the title that LCC found. "MIT OR GPL-2.0" from the license section says more.
-                named = re.findall(r"[\w.+-]+", " ".join(expressions))
-                if expression and not any(name == expression or name.startswith(f"{expression}-") for name in named):
-                    expressions.insert(0, expression)
-            for item in expressions:
-                # Higher confidence if we detected a specific license (not UNKNOWN)
-                confidence = 0.7 if item != "UNKNOWN" else 0.2
-                evidences.append(
-                    LicenseEvidence(
-                        source="filesystem",
-                        license_expression=item,
-                        confidence=confidence,
-                        raw_data={"path": str(candidate.relative_to(root))},
-                        url=None,
-                    )
-                )
+        for path in files:
+            evidences += self._license_evidence(component, path)
+        if is_project(component):
+            evidences += self._declared_evidence(component, files)
+        for path in readme_files(component, self.config.exclude_patterns):
+            text, _ = self._read(component, path, _README_LIMIT)
+            for expression in licenses_in_readme(text or ""):
+                confidence = UNKNOWN_CONFIDENCE if expression == UNKNOWN else README_CONFIDENCE
+                evidences.append(self._evidence(expression, confidence, component, path, "readme"))
         return evidences
 
-    def _readme_licenses(self, path: Path, root: Path) -> list[str]:
-        # An installed package is a component of its own. Its README is not about this project.
-        if _INSTALLED_PACKAGES.intersection(path.relative_to(root).parts):
-            return []
+    def _license_evidence(self, component: Component, path: Path) -> Iterator[LicenseEvidence]:
+        text, is_whole = self._read(component, path, _LICENSE_LIMIT)
+        identified = identify(text, _LICENSE_LIMIT) if text and is_whole else None
+        if identified is None:
+            yield self._evidence(UNKNOWN, UNKNOWN_CONFIDENCE, component, path, "license_file")
+            # The tag proves nothing here, but it can name a denied license.
+            for tag in dict.fromkeys(tags_in(text or "")):
+                yield self._evidence(tag, UNKNOWN_CONFIDENCE, component, path, "license_tag")
+            return
+        for expression in dict.fromkeys((identified.expression, *identified.readings)):
+            yield self._evidence(expression, identified.confidence, component, path, "license_file")
+
+    def _declared_evidence(self, component: Component, files: list[Path]) -> Iterator[LicenseEvidence]:
+        """What the manifest of a project package says about its license."""
+        declared = component.metadata.get(DECLARED_KEY)
+        path = absolute_path(component, Path(component.path)) if component.path else None
+        if not isinstance(declared, str) or not declared.strip() or path is None:
+            return
+        pointer = _IN_FILE.fullmatch(declared.strip())
+        if pointer and Path(pointer[1]).name in {item.name for item in files}:
+            return
+        expression = declared.strip() if is_license(declared) else UNKNOWN
+        confidence = UNKNOWN_CONFIDENCE if expression == UNKNOWN else DECLARED_CONFIDENCE
+        evidence = self._evidence(expression, confidence, component, path, "manifest")
+        evidence.source = "manifest"
+        evidence.raw_data["declared"] = declared
+        yield evidence
+
+    def _evidence(self, expression: str, confidence: float, component: Component, path: Path, kind: str) -> LicenseEvidence:
+        return LicenseEvidence(
+            source=self.name,
+            license_expression=expression,
+            confidence=confidence,
+            raw_data={"path": relative_name(component, path), "kind": kind},
+        )
+
+    def _read(self, component: Component, path: Path, limit: int) -> tuple[str | None, bool]:
+        """The text of a file, and False when the file is longer than ``limit`` or cannot be read."""
         try:
-            with path.open("r", encoding="utf-8", errors="ignore") as handle:
-                return licenses_in_readme(handle.read(_README_LIMIT))
-        except OSError:
-            return []
-
-    def _resolve_root(self, component: Component) -> Path | None:
-        if component.path:
-            return Path(component.path).parent
-        # Do not fallback to project_root for components without a path (e.g. dependencies).
-        # This prevents scanning the entire repo for external packages.
-        return None
-
-    def _iter_license_files(self, root: Path) -> Iterable[Path]:
-        seen: set[Path] = set()
-        for pattern in self.LICENSE_GLOBS:
-            for candidate in root.glob(pattern):
-                if candidate not in seen:
-                    seen.add(candidate)
-                    yield candidate
-        for pattern in self.LICENSE_GLOBS:
-            for candidate in root.glob(f"**/{pattern}"):
-                if candidate not in seen:
-                    seen.add(candidate)
-                    yield candidate
-
-    def _load_gitignore(self, root: Path) -> list[str]:
-        patterns: list[str] = []
-        gitignore = root / ".gitignore"
-        if not gitignore.exists():
-            return patterns
-        for line in gitignore.read_text(encoding="utf-8", errors="ignore").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            patterns.append(line)
-        return patterns
-
-    def _ignored(self, path: Path, root: Path, patterns: list[str]) -> bool:
-        # Check explicit config exclusions (glob patterns)
-        if self.config.exclude_patterns:
-            for pattern in self.config.exclude_patterns:
-                if path.match(pattern):
-                    return True
-                try:
-                    if path.relative_to(root).match(pattern):
-                        return True
-                except ValueError:
-                    pass
-
-        relative = path.relative_to(root)
-        return any(fnmatch.fnmatch(str(relative), pattern) for pattern in patterns)
-
-    def _detect_spdx_identifier(self, path: Path, *, is_readme: bool = False) -> str | None:
-        try:
-            with path.open("r", encoding="utf-8") as handle:
-                if is_readme:
-                    return self._extract_identifier(io.StringIO(without_compatible(handle.read(_README_LIMIT))))
-                return self._extract_identifier(handle)
-        except UnicodeDecodeError:
             with path.open("rb") as handle:
-                content = handle.read().decode("utf-8", errors="ignore")
-                return self._extract_identifier(io.StringIO(content))
-        except OSError:
-            return None
-
-    def _extract_identifier(self, handle: io.TextIOBase) -> str | None:
-        # Read first 2000 characters to detect license
-        content_chars = []
-        char_count = 0
-        for line in handle:
-            content_chars.append(line)
-            char_count += len(line)
-            if char_count > 2000:
-                break
-
-        content = "".join(content_chars)
-        content_lower = content.lower()
-
-        # First, check for SPDX identifier
-        for line in content_chars:
-            line = line.strip()
-            if "SPDX-License-Identifier:" in line:
-                _, _, identifier = line.partition("SPDX-License-Identifier:")
-                return identifier.strip()
-
-        # Identify the license from its signatures. The signature that appears
-        # earliest in the text wins, because a LICENSE file leads with its own
-        # license name; a license merely referenced later (for example a bundled
-        # dependency) does not override the file's declared license.
-        best_position: int | None = None
-        best_id: str | None = None
-        for regex, spdx_id in _LICENSE_SIGNATURES:
-            match = regex.search(content_lower)
-            if match is not None and (best_position is None or match.start() < best_position):
-                best_position = match.start()
-                best_id = spdx_id
-
-        return best_id
+                data = handle.read(limit + 1)
+        except OSError as error:
+            component.metadata.setdefault("resolver_errors", []).append(
+                {"resolver": self.name, "error": f"could not read {relative_name(component, path)}: {error.strerror or error}"}
+            )
+            return None, False
+        is_utf16 = data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+        text = data[:limit].decode("utf-16" if is_utf16 else "utf-8-sig", errors="ignore")
+        return text, len(data) <= limit

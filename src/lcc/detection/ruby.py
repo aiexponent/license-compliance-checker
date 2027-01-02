@@ -13,24 +13,48 @@
 # limitations under the License.
 
 """
-Ruby ecosystem detector implementation.
+Ruby/Bundler ecosystem detector implementation.
+
+A Gemfile is code. This detector reads the usual ways to name a gem, and says so for the rest.
 """
 
 from __future__ import annotations
 
+import os
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
-from lcc.detection.base import Detector
+from lcc.detection.base import LONGEST_PATH, Detector, dependency_depths
+from lcc.detection.code import Code
 from lcc.models import Component, ComponentType
 
-RequirementSpec = tuple[str, str | None, dict[str, object]]
+RequirementSpec = tuple[str, str | None, dict[str, Any]]
+
+# Where upper and lower case are the same, Bundler also finds "gemfile".
+_GEMFILES = ("Gemfile", "gemfile", "gems.rb", "*.gemfile")
+_LOCKS = ("Gemfile.lock", "gemfile.lock", "gems.locked", "*.gemfile.lock")
+_PARTS = re.compile(
+    r"""(?ms:^=begin\b.*?(?:^=end\b|(?P<open>\Z)))"""
+    r"""|(?P<string>"(?:[^"\\\n]|\\.)*+"?|'(?:[^'\\\n]|\\.)*+'?|%[qQwWiI](?:<[^>\n]*>?|\([^)\n]*\)?|\[[^\]\n]*\]?|\{[^}\n]*\}?))"""
+    r"""|\#[^\n]*"""
+)
+# A name between quotes. Code can be inside one: "gem-#{name}".
+_NAME = re.compile(r"""\s*(?:"([^"#\n]+)"|'([^'\n]+)'|%[qQ][<({\[]([^>)}\]#\n]+)[>)}\]])(?!\s*[+%*])""")
+_GEM = re.compile(r"(?<![\w.:@$'-])(?:(?:gem|plugin)(?=[ \t(])|(?:public_|__)?send(?:__)?(?=[ \t(]+:(?:gem|plugin)\b))")
+# These bring in gems from other files, or from code that LCC does not run.
+_OTHER_CODE = re.compile(r"(?<![\w:@$'-])(?:eval_gemfile|instance_eval|eval)(?=[ \t(])")
+_GEMSPEC = re.compile(r"(?<![\w.:@$'-])gemspec(?![\w.:?!]|\s*=)")
+_NEEDS = re.compile(
+    r"\.\s*(?:(?:add_(?:runtime_|development_)?dependency|dependencies)\b|(?:public_|__)?send(?:__)?(?=[ \t(]+:(?:add_\w*)?dependenc))"
+)
+_PATH = re.compile(r"""\bpath(?:\s*=>|:)\s*["']([^"'\n]+)["']""")
 
 
 class RubyDetector(Detector):
     """
-    Detects Ruby gems from Gemfile and Gemfile.lock.
+    Detects Ruby gems from Gemfile, Gemfile.lock and .gemspec files in every folder.
     """
 
     def __init__(self) -> None:
@@ -38,89 +62,112 @@ class RubyDetector(Detector):
 
     def supports(self, project_root: Path) -> bool:
         """Check if project has Ruby manifests."""
-        return (project_root / "Gemfile").exists() or (project_root / "Gemfile.lock").exists()
+        return bool(self._find(project_root, *_GEMFILES, *_LOCKS, "*.gemspec"))
+
+    def _find(self, project_root: Path, *names: str) -> list[Path]:
+        """Bundler installs gems in vendor/bundle. Their own manifests are not part of the project."""
+        return [path for path in self.find(project_root, *names) if "vendor/bundle/" not in path.relative_to(project_root).as_posix()]
 
     def discover(self, project_root: Path) -> Sequence[Component]:
-        """Discover Ruby gems from Gemfile and Gemfile.lock."""
-        specs: dict[str, Component] = {}
-        # Track gem names declared in Gemfile (direct deps)
-        gemfile_direct_names: set[str] = set()
+        """Discover Ruby gems from every folder."""
+        components: dict[tuple[str, str], Component] = {}
 
-        def register(name: str, version: str | None, source: str, metadata: dict[str, object] | None = None) -> None:
-            # Use name as key to merge different versions
-            if name not in specs:
-                # Prefer locked version from Gemfile.lock
-                normalized_version = version or "*"
-                specs[name] = Component(
-                    type=ComponentType.RUBY,
-                    name=name,
-                    version=normalized_version,
-                    metadata={"sources": []},
+        def register(path: Path, name: str, version: str | None, metadata: dict[str, Any]) -> Component:
+            key = (name, version or "*")
+            if key not in components:
+                components[key] = Component(
+                    type=ComponentType.RUBY, name=name, version=version or "*", metadata={"sources": [], "project_root": str(project_root)}
                 )
-                specs[name].metadata["project_root"] = str(project_root)
+            source = path.relative_to(project_root).as_posix()
+            components[key].metadata["sources"].append({"source": source, "project_root": str(project_root), **metadata})
+            return components[key]
 
-            component = specs[name]
+        # Folder and name of a gem -> the version that the lockfile has for it.
+        locked: dict[tuple[Path, str], str] = {}
+        graph: dict[str, list[str]] = {}
+        for path in self._find(project_root, *_LOCKS):
+            text = self.read_text(path, errors="replace") or ""
+            gems = list(self._parse_gemfile_lock(text))
+            if not gems and re.search(r"^ {4,}\S", text, re.MULTILINE):
+                self.report_problem(path, "LCC finds no gem in it")
+            for name, version, metadata in gems:
+                locked.setdefault((path.parent, name), str(version))
+                register(path, name, version, metadata)
+            graph.update(self._build_gemfile_lock_dependency_graph(text))
 
-            # Update version if we have a locked version and current is not
-            if version and version != "*" and component.version == "*":
-                component.version = version
+        direct: set[str] = set()
+        for path in self._find(project_root, *_GEMFILES, "*.gemspec"):
+            code = self.read_code(path, _PARTS)
+            for name, version, metadata in self._gems(path, code, _NEEDS if path.suffix == ".gemspec" else _GEM):
+                # An exact version that is not the locked one is another package.
+                register(path, name, version or locked.get((path.parent, name)), metadata)
+                direct.add(name)
+            if path.suffix != ".gemspec":
+                self._check_other_sources(project_root, path, code)
 
-            component.metadata.setdefault("sources", [])
-            source_entry: dict[str, object] = {"source": source, "project_root": str(project_root)}
-            if metadata:
-                source_entry.update(metadata)
-            component.metadata["sources"].append(source_entry)
-
-        # Parse Gemfile.lock first (most accurate)
-        for requirement in self._parse_gemfile_lock(project_root):
-            name, version, metadata = requirement
-            register(name, version, "Gemfile.lock", metadata)
-
-        # Parse Gemfile (may have version constraints) and collect direct names
-        for requirement in self._parse_gemfile(project_root):
-            name, version, metadata = requirement
-            register(name, version, "Gemfile", metadata)
-            gemfile_direct_names.add(name)
-
-        # Build Gemfile.lock dependency graph for depth calculation
-        lock_dep_graph: dict[str, list[str]] = {}
-        lock_dep_graph = self._build_gemfile_lock_dependency_graph(project_root)
-
-        # Compute depths from the dependency graph
-        depth_map: dict[str, int] = {}
-        parent_map: dict[str, list[str]] = {}
-        if lock_dep_graph:
-            depth_map, parent_map = self._compute_gem_dependency_depths(
-                gemfile_direct_names, lock_dep_graph,
-            )
-
-        # Assign dependency depth metadata
-        for component in specs.values():
-            comp_name = component.name
-            is_direct = comp_name in gemfile_direct_names
-            # Determine source type
-            source_files = [s.get("source", "") for s in component.metadata.get("sources", [])]
-            has_manifest = any(str(s) == "Gemfile" for s in source_files)
-            has_lockfile = any(str(s) == "Gemfile.lock" for s in source_files)
-            if has_manifest and has_lockfile:
-                dep_source = "both"
-            elif has_lockfile:
-                dep_source = "lockfile"
-            else:
-                dep_source = "manifest"
-
+        depths, parents = dependency_depths(direct, graph) if graph else ({}, {})
+        for component in components.values():
+            in_lock = {str(item["source"]).endswith((".lock", ".locked")) for item in component.metadata["sources"]}
+            is_direct = component.name in direct
             component.metadata["is_direct"] = is_direct
-            component.metadata["dependency_depth"] = depth_map.get(comp_name, 0 if is_direct else 1)
-            component.metadata["parent_packages"] = parent_map.get(comp_name, [])
-            component.metadata["dependency_source"] = dep_source
+            component.metadata["dependency_depth"] = depths.get(component.name, 0 if is_direct else 1)
+            component.metadata["parent_packages"] = parents.get(component.name, [])
+            component.metadata["dependency_source"] = "both" if len(in_lock) == 2 else "lockfile" if True in in_lock else "manifest"
+        return list(components.values())
 
-        return list(specs.values())
+    # -------------------------
+    # Gemfile and .gemspec
+    # -------------------------
+
+    def _gems(self, path: Path, code: Code, calls: re.Pattern[str]) -> Iterator[RequirementSpec]:
+        """Every gem that is named in plain text. The other calls are problems."""
+        for call, end in code.calls(calls):
+            start = code.skip_blanks(call.end(), end)
+            if code.bare.startswith("(", start):
+                start, end = start + 1, code.closing(start)
+            name = _NAME.match(code.text, start, end)
+            if name is None:
+                self.report_line(path, code.line(call.start()), code.text[call.start() : end])
+            else:
+                yield self._requirement(name[1] or name[2] or name[3], " ".join(code.text[name.end() : end].split()))
+
+    def _check_other_sources(self, root: Path, path: Path, code: Code) -> None:
+        for call, end in code.calls(_OTHER_CODE):
+            self.report_line(path, code.line(call.start()), code.text[call.start() : end])
+        for call, end in code.calls(_GEMSPEC):
+            place = _PATH.search(code.text, call.end(), end)
+            name = place[1] if place else "."
+            folder = Path(os.path.normpath(path.parent / name[:LONGEST_PATH]))
+            is_below = len(name) <= LONGEST_PATH and (folder == root or root in folder.parents)
+            # LCC reads every .gemspec file below the scanned folder.
+            if not is_below or not os.path.isdir(folder) or not any(folder.glob("*.gemspec")):
+                self.report_line(path, code.line(call.start()), "gemspec, but LCC finds no .gemspec file for it")
+
+    def _requirement(self, name: str, rest: str) -> RequirementSpec:
+        """The version and the options after the name of a gem."""
+        metadata: dict[str, Any] = {}
+        constraints = re.findall(r"['\"]([~>=<!\s0-9.]+)['\"]", rest)
+        version = next((item.strip() for item in constraints if re.fullmatch(r"[0-9.]+", item.strip())), None)
+        if constraints:
+            metadata["constraints"] = constraints
+        group = re.search(r"group:\s*(?::(\w+)|\[([^\]]+)\])", rest)
+        if group and group[1]:
+            metadata["group"] = group[1]
+        elif group:
+            metadata["groups"] = [item.strip().strip(":") for item in group[2].split(",")]
+        if re.search(r"require:\s*['\"]?false", rest):
+            metadata["require"] = False
+        for key in ("git", "branch", "tag"):
+            value = re.search(rf"\b{key}:\s*['\"]([^'\"]+)['\"]", rest)
+            if value:
+                metadata[key] = value[1]
+        return name, version, metadata
 
     # -------------------------
     # Dependency depth helpers
     # -------------------------
 
-    def _build_gemfile_lock_dependency_graph(self, project_root: Path) -> dict[str, list[str]]:
+    def _build_gemfile_lock_dependency_graph(self, content: str) -> dict[str, list[str]]:
         """Build a dependency graph from Gemfile.lock specs section.
 
         Parses the indentation-based structure where:
@@ -129,14 +176,6 @@ class RubyDetector(Detector):
 
         Returns a mapping of gem name -> list of dependency names.
         """
-        path = project_root / "Gemfile.lock"
-        if not path.exists():
-            return {}
-        try:
-            content = path.read_text(encoding="utf-8")
-        except Exception:
-            return {}
-
         graph: dict[str, list[str]] = {}
         in_specs = False
         current_gem: str | None = None
@@ -172,48 +211,9 @@ class RubyDetector(Detector):
 
         return graph
 
-    def _compute_gem_dependency_depths(
-        self,
-        direct_names: set[str],
-        dep_graph: dict[str, list[str]],
-    ) -> tuple[dict[str, int], dict[str, list[str]]]:
-        """BFS from direct dependencies to compute depth and parent_packages."""
-        from collections import deque
-
-        depth_map: dict[str, int] = {}
-        parent_map: dict[str, list[str]] = {}
-
-        queue: deque[str] = deque()
-        for name in direct_names:
-            depth_map[name] = 0
-            parent_map[name] = []
-            queue.append(name)
-
-        while queue:
-            current = queue.popleft()
-            current_depth = depth_map[current]
-            for child in dep_graph.get(current, []):
-                if child not in depth_map:
-                    depth_map[child] = current_depth + 1
-                    parent_map[child] = [current]
-                    queue.append(child)
-                else:
-                    if current not in parent_map.get(child, []):
-                        parent_map.setdefault(child, []).append(current)
-
-        return depth_map, parent_map
-
-    def _parse_gemfile_lock(self, project_root: Path) -> Iterable[RequirementSpec]:
+    def _parse_gemfile_lock(self, content: str) -> Iterable[RequirementSpec]:
         """Parse Gemfile.lock for exact gem versions."""
-        path = project_root / "Gemfile.lock"
-        if not path.exists():
-            return []
-
         results: list[RequirementSpec] = []
-        try:
-            content = path.read_text(encoding="utf-8")
-        except Exception:
-            return []
 
         # Gemfile.lock structure:
         # GEM
@@ -242,98 +242,9 @@ class RubyDetector(Detector):
             # Parse gem entry: "    gem-name (version)"
             # Specs are indented with 4 spaces, dependencies with 6+
             if line.startswith("    ") and not line.startswith("      "):
-                match = re.match(r"    ([a-zA-Z0-9_-]+)\s+\(([^)]+)\)", line_stripped)
+                match = re.match(r"    ([a-zA-Z0-9_.-]+)\s+\(([^)]+)\)", line_stripped)
                 if match:
                     name, version = match.groups()
                     results.append((name, version, {"locked": True}))
-
-        return results
-
-    def _parse_gemfile(self, project_root: Path) -> Iterable[RequirementSpec]:
-        """Parse Gemfile for gem declarations."""
-        path = project_root / "Gemfile"
-        if not path.exists():
-            return []
-
-        results: list[RequirementSpec] = []
-        try:
-            content = path.read_text(encoding="utf-8")
-        except Exception:
-            return []
-
-        # Parse gem declarations:
-        # gem 'name'
-        # gem 'name', 'version'
-        # gem 'name', '~> version'
-        # gem 'name', '>= version', '< version'
-        # gem "name", require: false, group: :development
-
-        for line in content.splitlines():
-            line = line.strip()
-
-            # Skip comments and empty lines
-            if not line or line.startswith("#"):
-                continue
-
-            # Match gem declarations
-            # Pattern: gem 'name' or gem "name"
-            gem_match = re.match(r"gem\s+['\"]([^'\"]+)['\"](.*)$", line)
-            if not gem_match:
-                continue
-
-            name = gem_match.group(1)
-            rest = gem_match.group(2).strip()
-
-            version = None
-            metadata: dict[str, object] = {}
-
-            # Extract version constraints
-            # Look for quoted version strings after the gem name
-            version_matches = re.findall(r"['\"]([~>=<!\s0-9.]+)['\"]", rest)
-            if version_matches:
-                # If there's an exact version (just numbers and dots)
-                for ver in version_matches:
-                    ver = ver.strip()
-                    if re.match(r"^[0-9.]+$", ver):
-                        version = ver
-                        break
-                # Store all constraints
-                if version_matches:
-                    metadata["constraints"] = version_matches
-
-            # Extract group information
-            if "group:" in rest:
-                group_match = re.search(r"group:\s*:(\w+)", rest)
-                if group_match:
-                    metadata["group"] = group_match.group(1)
-                # Handle array of groups: group: [:development, :test]
-                group_array_match = re.search(r"group:\s*\[([^\]]+)\]", rest)
-                if group_array_match:
-                    groups = [g.strip().strip(":") for g in group_array_match.group(1).split(",")]
-                    metadata["groups"] = groups
-
-            # Extract require information
-            if "require:" in rest:
-                if "require: false" in rest or 'require: "false"' in rest or "require: 'false'" in rest:
-                    metadata["require"] = False
-
-            # Extract git information
-            if "git:" in rest:
-                git_match = re.search(r"git:\s*['\"]([^'\"]+)['\"]", rest)
-                if git_match:
-                    metadata["git"] = git_match.group(1)
-
-            # Extract branch/tag/ref
-            if "branch:" in rest:
-                branch_match = re.search(r"branch:\s*['\"]([^'\"]+)['\"]", rest)
-                if branch_match:
-                    metadata["branch"] = branch_match.group(1)
-
-            if "tag:" in rest:
-                tag_match = re.search(r"tag:\s*['\"]([^'\"]+)['\"]", rest)
-                if tag_match:
-                    metadata["tag"] = tag_match.group(1)
-
-            results.append((name, version, metadata))
 
         return results

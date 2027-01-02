@@ -86,6 +86,33 @@ def test_unrecognised_ai_license_is_flagged_not_assumed_permissive(resolver):
     assert component.metadata.get("ai_license_restricted") is True
 
 
+@pytest.mark.parametrize(
+    ("card", "expected"),
+    [
+        ("SSPL-1.0", "SSPL-1.0"),
+        ("sspl-1.0", "SSPL-1.0"),
+        ("SSPL-1.0 OR MIT", "SSPL-1.0 OR MIT"),
+        ("mit and sspl-1.0", "MIT AND SSPL-1.0"),
+        ("(MIT OR GPL-3.0) AND CC-BY-NC-4.0", "(MIT OR GPL-3.0) AND CC-BY-NC-4.0"),
+        ("Apache-2.0 WITH LLVM-exception", "Apache-2.0 WITH LLVM-exception"),
+        # Only the part that is not an SPDX ID gets the prefix.
+        ("acme-1.0 OR MIT", "LicenseRef-acme-1.0 OR MIT"),
+        ("Apache-2.0 AND llama3.1", "Apache-2.0 AND LicenseRef-llama-3.1"),
+        ("LicenseRef-acme-1.0", "LicenseRef-acme-1.0"),
+        ("gpl", "LicenseRef-gpl"),
+        ("openrail++", "LicenseRef-openrail++"),
+        ("MIT OR unknown", "MIT OR unknown"),
+        ("My Own License", "LicenseRef-My Own License"),
+    ],
+)
+def test_only_a_name_that_is_not_an_spdx_id_gets_the_prefix(resolver, card, expected):
+    component = _model(card)
+    (evidence,) = resolver.resolve(component)
+    assert evidence.license_expression == expected
+    # A license that is not on the short list of permissive ones keeps its label.
+    assert component.metadata.get("ai_license_restricted") is True
+
+
 def test_gguf_hint_is_used_when_no_card(resolver):
     component = _model(None, detected_license_hint="llama 3")
     evidences = list(resolver.resolve(component))

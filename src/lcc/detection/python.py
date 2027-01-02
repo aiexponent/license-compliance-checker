@@ -14,29 +14,95 @@
 
 """
 Python ecosystem detector implementation.
+
+A package from git, a URL or a local path is listed, but never looked up on PyPI
+by its name: PyPI can have another package under that name.
 """
 
 from __future__ import annotations
 
-import ast
-import zipfile
-from collections import defaultdict
-from collections.abc import Iterable, MutableMapping, Sequence
-from email.parser import Parser
+import configparser
+import os
+import re
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, TypeVar
+from urllib.parse import unquote, urlsplit
 
-from packaging.requirements import Requirement
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name
 
-try:  # Python 3.11+
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover
-    import tomli as tomllib  # type: ignore
-
-from lcc.detection.base import Detector
+from lcc.detection.base import LONGEST_PATH, Detector, dependency_depths
+from lcc.detection.setup_py import SetupFile
 from lcc.models import Component, ComponentType
+from lcc.resolution.assets import NO_REGISTRY_KEY
+from lcc.utils.text import word_set
 
-RequirementSpec = tuple[str, str | None, dict[str, object]]
+_MANIFESTS = ("pyproject.toml", "setup.py", "setup.cfg", "Pipfile", "poetry.lock")
+# The lists that belong to the package of their folder.
+_OWN_LISTS = frozenset({"pyproject.toml", "setup.py", "setup.cfg"})
+# Lists that LCC does not read yet. The first ones hold more than their manifest, which LCC does read.
+_LOCKS_OF_PYPROJECT = ("uv.lock", "pdm.lock", "pylock.toml")
+_LOCK_OF_PIPFILE = "Pipfile.lock"
+_UNREAD = ("conda-lock.yml", "pixi.toml", "pixi.lock")
+_LOCAL_KEYS = ("path", "file", "git", "hg", "svn", "bzr", "url", "workspace")
+_LOCAL_LOCK_TYPES = frozenset({"directory", "file", "git", "url"})
+# Tools of a conda environment, not dependencies.
+_CONDA_TOOLS = frozenset({"python", "pip", "conda", "setuptools", "wheel"})
+_PIPFILE_SETTINGS = frozenset({"source", "requires", "scripts", "pipenv", "pipfile"})
+
+_NAME = r"[A-Za-z0-9](?:[\w.-]*[A-Za-z0-9])?"
+_OPTION = re.compile(r"(--?[A-Za-z][\w-]*)(?:\s*=\s*|\s*)(.*)")
+_FILE_OPTIONS = frozenset({"-r", "--requirement"})
+_EDITABLE_OPTIONS = frozenset({"-e", "--editable"})
+# These say where and how pip looks for packages. They name no package.
+_OTHER_OPTIONS = word_set(
+    "-c --constraint -i --index-url --pypi-url --extra-index-url --no-index -f --find-links --no-binary --only-binary "
+    "--prefer-binary --require-hashes --pre --trusted-host --use-feature --process-dependency-links --allow-external "
+    "--allow-unverified --allow-all-external --no-use-wheel --use-wheel --always-unzip -Z --global-option --install-option "
+    "--config-settings --no-deps --no-build-isolation --uploaded-prior-to"
+)
+_URL = re.compile(r"(?:(?:git|hg|svn|bzr)\+[a-z+]+|git|https?|ftp|ssh|file):", re.IGNORECASE)
+_ARCHIVE = re.compile(r"\.(?:whl|zip|tar|tar\.gz|tgz|tar\.bz2|tar\.xz)$", re.IGNORECASE)
+_LOOSE = re.compile(rf"({_NAME})\s*(?:\[[^\]]*\])?\s*([<>=!~][^;]*)(?:;.*)?")
+_CONDA = re.compile(r"(?:[^\s:]+::)?([A-Za-z0-9_][\w.-]*)\s*(.*)")
+_Content = TypeVar("_Content")
+
+
+@dataclass(frozen=True)
+class _Need:
+    """One package that a list asks for."""
+
+    name: str
+    version: str | None = None
+    # The range or address as written, when it is not one exact version.
+    spec: str | None = None
+    in_registry: bool = True
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _Project:
+    """The Python package that a folder holds."""
+
+    folder: Path
+    name: str | None
+    version: str | None
+
+    def is_named_by(self, need: _Need) -> bool:
+        """True for a list that asks for its own package, such as ``all = ["myproj[dev]"]``."""
+        if not need.in_registry or not self.name or canonicalize_name(need.name) != canonicalize_name(self.name):
+            return False
+        wanted = f"=={need.version}" if need.version else need.spec
+        if not wanted:
+            return True
+        try:
+            # An older or newer release of the same name is another package.
+            return bool(self.version) and SpecifierSet(wanted).contains(str(self.version), prereleases=True)
+        except InvalidSpecifier:
+            return False
 
 
 class PythonDetector(Detector):
@@ -47,631 +113,562 @@ class PythonDetector(Detector):
     def __init__(self) -> None:
         super().__init__(name="python")
 
-    def supports(self, project_root: Path) -> bool:  # pragma: no cover - simple predicate
-        manifests = ["requirements.txt", "setup.py", "pyproject.toml", "Pipfile", "poetry.lock", "environment.yml"]
-        if any((project_root / manifest).exists() for manifest in manifests):
-            return True
-
-        # Recursive check for nested projects (e.g. monorepos)
-        # Check for key manifests in subdirectories
-        patterns = ["**/requirements.txt", "**/pyproject.toml", "**/setup.py", "**/Pipfile", "**/poetry.lock"]
-        for pattern in patterns:
-            try:
-                # Use next() to return True as soon as one is found, preventing full traversal
-                if next(project_root.rglob(pattern), None):
-                    return True
-            except (OSError, PermissionError):
-                continue
-        return False
+    def supports(self, project_root: Path) -> bool:
+        names = (*_MANIFESTS, *_LOCKS_OF_PYPROJECT, _LOCK_OF_PIPFILE, *_UNREAD)
+        return bool(self.find(project_root, *names) or self.requirements_files(project_root) or self.environment_files(project_root))
 
     def discover(self, project_root: Path) -> Sequence[Component]:
-        specs: dict[tuple[str, str], Component] = {}
-        # Track which canonical names appear in manifest files (direct deps)
-        manifest_direct_names: set[str] = set()
+        return _Scan(self, project_root).run()
 
-        def register(
-            name: str,
-            version: str | None,
-            source: str,
-            metadata: MutableMapping[str, object] | None = None,
-        ) -> None:
-            canonical = canonicalize_name(name)
-            normalized_version = version or "*"
-            key = (canonical, normalized_version)
-            if key not in specs:
-                specs[key] = Component(
-                    type=ComponentType.PYTHON,
-                    name=name,
-                    version=normalized_version,
-                    metadata={"sources": []},
+    def requirements_files(self, project_root: Path) -> list[Path]:
+        """requirements.txt, requirements_dev.txt, dev-requirements.txt, requirements.in and requirements/dev.txt."""
+        return [
+            path
+            for path in self.find(project_root, "*.txt", "*.in")
+            if "requirements" in path.stem.lower() or "requirements" in path.relative_to(project_root).parts[:-1]
+        ]
+
+    def environment_files(self, project_root: Path) -> list[Path]:
+        """The files of conda: environment.yml, environment.yaml and environment-dev.yml."""
+        return [path for path in self.find(project_root, "*.yml", "*.yaml") if path.name.startswith("environment")]
+
+
+class _Scan:
+    """Everything that is found in one project."""
+
+    def __init__(self, detector: PythonDetector, root: Path) -> None:
+        self.detector = detector
+        self.root = root
+        self.components: dict[tuple[bool, str, str], Component] = {}
+        self.direct: set[str] = set()
+        self.children: dict[str, list[str]] = {}
+        self.projects: dict[Path, _Project] = {}
+        self.files_read: set[Path] = set()
+        # Lists with at least one package, per folder, and lists that LCC found but could not read.
+        self.lists: dict[Path, set[str]] = {}
+        self.unread: list[tuple[Path, str]] = []
+        # Folders where LCC read all of the list that "dynamic" in pyproject.toml means.
+        self.complete: set[Path] = set()
+
+    def run(self) -> list[Component]:
+        find = self.detector.find
+        tomls = self._read_all("pyproject.toml", self.detector.read_toml)
+        configs = self._read_all("setup.cfg", self._read_config)
+        setups = self._read_all("setup.py", self._read_setup)
+        self._note_projects(tomls, configs, setups)
+
+        for path in self.detector.requirements_files(self.root):
+            self._requirements(path)
+        for path, setup in setups:
+            self._setup(path, setup)
+        for path, config in configs:
+            self._config(path, config)
+        for path, data in tomls:
+            self._pyproject(path, data)
+        for path in find(self.root, "Pipfile"):
+            self._pipfile(path)
+        for path in find(self.root, "poetry.lock"):
+            self._poetry_lock(path)
+        for path in self.detector.environment_files(self.root):
+            self._environment(path)
+
+        self._report_unread()
+        self._report_unread_files({path.parent for path, _ in tomls})
+        self._add_depths()
+        return list(self.components.values())
+
+    def _read_all(self, name: str, reader: Callable[[Path], _Content | None]) -> list[tuple[Path, _Content]]:
+        return [(path, data) for path in self.detector.find(self.root, name) if (data := reader(path)) is not None]
+
+    # -------------------------
+    # Results
+    # -------------------------
+
+    def _add(self, path: Path, label: str, need: _Need, source: str | None = None, *, is_direct: bool = True) -> None:
+        folder = path.parent
+        self.lists.setdefault(folder, set()).add(f"{path.name} {label}")
+        if folder.name == "requirements":
+            self.lists.setdefault(folder.parent, set()).add(f"{path.name} {label}")
+        # "all = ['myproj[dev]']" is the package itself. A requirements file with its name gets it from PyPI, as pip does.
+        if path.name in _OWN_LISTS and (project := self.projects.get(folder)) and project.is_named_by(need):
+            return
+        name = canonicalize_name(need.name)
+        version = need.version or "*"
+        key = (need.in_registry, name, version)
+        if key not in self.components:
+            self.components[key] = Component(
+                type=ComponentType.PYTHON,
+                name=need.name,
+                version=version,
+                metadata={"sources": [], "project_root": str(self.root)},
+            )
+        metadata = self.components[key].metadata
+        if not need.in_registry:
+            metadata[NO_REGISTRY_KEY] = True
+        if need.spec and version == "*":
+            metadata.setdefault("version_spec", need.spec)
+        entry = {"source": source or self._relative(path), "project_root": str(self.root), **need.metadata}
+        if need.spec:
+            entry["specifier"] = need.spec
+        metadata["sources"].append(entry)
+        if is_direct:
+            self.direct.add(name)
+
+    def _add_depths(self) -> None:
+        depths, parents = dependency_depths(self.direct, self.children) if self.children else ({}, {})
+        for (_, name, _), component in self.components.items():
+            metadata = component.metadata
+            in_lock = {str(item["source"]).endswith(".lock") for item in metadata["sources"]}
+            is_direct = name in self.direct
+            metadata["is_direct"] = is_direct
+            metadata["dependency_depth"] = depths.get(name, 0 if is_direct else 1)
+            metadata["parent_packages"] = parents.get(name, [])
+            metadata["dependency_source"] = "both" if len(in_lock) == 2 else "lockfile" if True in in_lock else "manifest"
+            licenses = {item["license"] for item in metadata["sources"] if isinstance(item.get("license"), str)}
+            if licenses:
+                metadata["licenses"] = sorted(licenses)
+
+    def _report_unread(self) -> None:
+        for path, label in self.unread:
+            others = self.lists.get(path.parent, set()) - {f"{path.name} {label}"}
+            if others:
+                self.detector.coverage_warnings.append(
+                    f'{self._relative(path)}: LCC could not read all of the list "{label}". '
+                    "Packages that are only in that list are missing from this report."
                 )
-                specs[key].metadata["project_root"] = str(project_root)
-            component = specs[key]
-            component.metadata.setdefault("sources", [])
-            source_entry: dict[str, object] = {"source": source}
-            source_entry["project_root"] = str(project_root)
-            if metadata:
-                source_entry.update(metadata)
-            component.metadata["sources"].append(source_entry)
-            if metadata and metadata.get("license"):
-                licenses = component.metadata.setdefault("licenses", set())
-                if isinstance(licenses, set):
-                    licenses.add(metadata["license"])
-                else:  # pragma: no cover - defensive branch
-                    licenses = {metadata["license"]}
-                    component.metadata["licenses"] = licenses
-
-        # Helper to find files recursively
-        def find_files(pattern: str) -> Iterable[Path]:
-             return project_root.rglob(pattern)
-
-        # Requirements.txt
-        for requirement in self._parse_requirements_txt(project_root):
-            name, version, metadata = requirement
-            register(name, version, str(metadata.get("source", "requirements.txt")), metadata)
-            manifest_direct_names.add(canonicalize_name(name))
-
-        # setup.py
-        for path in find_files("setup.py"):
-            if self._is_excluded(path, project_root): continue
-            for requirement in self._parse_setup_py_file(path, project_root):
-                name, version, metadata = requirement
-                register(name, version, str(path.relative_to(project_root)), metadata)
-                manifest_direct_names.add(canonicalize_name(name))
-
-        # pyproject.toml
-        for path in find_files("pyproject.toml"):
-            if self._is_excluded(path, project_root): continue
-            for requirement in self._parse_pyproject_file(path, project_root):
-                 name, version, metadata = requirement
-                 register(name, version, str(metadata.pop("source", str(path.relative_to(project_root)))), metadata)
-                 manifest_direct_names.add(canonicalize_name(name))
-
-        # Pipfile
-        for path in find_files("Pipfile"):
-            if self._is_excluded(path, project_root): continue
-            for requirement in self._parse_pipfile_file(path, project_root):
-                name, version, metadata = requirement
-                register(name, version, str(path.relative_to(project_root)), metadata)
-                manifest_direct_names.add(canonicalize_name(name))
-
-        # poetry.lock — collect direct names from pyproject.toml before processing
-        for path in find_files("poetry.lock"):
-            if self._is_excluded(path, project_root): continue
-            pyproject_path = path.parent / "pyproject.toml"
-            poetry_direct_names = self._collect_poetry_direct_names(pyproject_path)
-            for requirement in self._parse_poetry_lock_file(path, project_root):
-                name, version, metadata = requirement
-                register(name, version, str(path.relative_to(project_root)), metadata)
-                # Poetry lock packages that also appear in pyproject.toml are direct
-                if canonicalize_name(name) in poetry_direct_names:
-                    manifest_direct_names.add(canonicalize_name(name))
-
-        # environment.yml
-        for path in find_files("environment.yml"):
-            if self._is_excluded(path, project_root): continue
-            for requirement in self._parse_environment_yml_file(path, project_root):
-                name, version, metadata = requirement
-                register(name, version, str(path.relative_to(project_root)), metadata)
-                manifest_direct_names.add(canonicalize_name(name))
-
-        for requirement in self._parse_local_metadata(project_root):
-            name, version, metadata = requirement
-            register(name, version, str(metadata.pop("source")), metadata)
-            manifest_direct_names.add(canonicalize_name(name))
-
-        # Build poetry.lock dependency graph for depth calculation
-        poetry_dep_graph: dict[str, list[str]] = {}
-        for path in find_files("poetry.lock"):
-            if self._is_excluded(path, project_root): continue
-            poetry_dep_graph.update(self._build_poetry_dependency_graph(path))
-
-        # Compute depths from the dependency graph
-        depth_map: dict[str, int] = {}
-        parent_map: dict[str, list[str]] = {}
-        if poetry_dep_graph:
-            depth_map, parent_map = self._compute_dependency_depths(
-                manifest_direct_names, poetry_dep_graph,
-            )
-
-        # Assign dependency depth metadata to all components
-        for (canonical_key, _version), component in specs.items():
-            canonical = canonical_key
-            is_direct = canonical in manifest_direct_names
-            # Determine source type
-            source_files = [s.get("source", "") for s in component.metadata.get("sources", [])]
-            has_manifest = any(
-                not str(s).endswith(".lock") and str(s) != "poetry.lock"
-                for s in source_files
-            )
-            has_lockfile = any(
-                str(s).endswith(".lock") or str(s) == "poetry.lock"
-                for s in source_files
-            )
-            if has_manifest and has_lockfile:
-                dep_source = "both"
-            elif has_lockfile:
-                dep_source = "lockfile"
             else:
-                dep_source = "manifest"
+                self.detector.report_problem(path, f'LCC cannot read the list "{label}", because code or a build tool fills it')
 
-            component.metadata["is_direct"] = is_direct
-            component.metadata["dependency_depth"] = depth_map.get(canonical, 0 if is_direct else 1)
-            component.metadata["parent_packages"] = parent_map.get(canonical, [])
-            component.metadata["dependency_source"] = dep_source
+    def _report_unread_files(self, folders_with_pyproject: set[Path]) -> None:
+        report, lists = self.detector.report_unread_files, set(self.lists)
+        report(self.root, *_LOCKS_OF_PYPROJECT, read=lists | folders_with_pyproject)
+        report(self.root, _LOCK_OF_PIPFILE, read=lists | {path.parent for path in self.detector.find(self.root, "Pipfile")})
+        report(self.root, *_UNREAD, read=lists)
 
-        for component in specs.values():
-            if isinstance(component.metadata.get("licenses"), set):
-                component.metadata["licenses"] = sorted(component.metadata["licenses"])
-        return list(specs.values())
+    def _relative(self, path: Path) -> str:
+        return Path(os.path.relpath(path, self.root)).as_posix()
 
     # -------------------------
-    # Dependency depth helpers
+    # The project itself
     # -------------------------
 
-    def _collect_poetry_direct_names(self, pyproject_path: Path) -> set[str]:
-        """Collect canonical names of direct dependencies from pyproject.toml poetry sections."""
-        direct: set[str] = set()
-        if not pyproject_path.exists():
-            return direct
-        try:
-            data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-        except Exception:
-            return direct
-        poetry_data = data.get("tool", {}).get("poetry", {})
-        if not isinstance(poetry_data, dict):
-            return direct
-        for section_key in ("dependencies", "dev-dependencies"):
-            deps = poetry_data.get(section_key, {})
-            if isinstance(deps, dict):
-                for name in deps:
-                    if name.lower() != "python":
-                        direct.add(canonicalize_name(name))
-        for _group_name, group_data in poetry_data.get("group", {}).items():
-            if isinstance(group_data, dict):
-                group_deps = group_data.get("dependencies", {})
-                if isinstance(group_deps, dict):
-                    for name in group_deps:
-                        if name.lower() != "python":
-                            direct.add(canonicalize_name(name))
-        # Also check project.dependencies
-        project_data = data.get("project", {})
-        if isinstance(project_data, dict):
-            for dep in project_data.get("dependencies", []) or []:
-                if isinstance(dep, str):
-                    try:
-                        req = Requirement(dep)
-                        direct.add(canonicalize_name(req.name))
-                    except Exception:
-                        pass
-        return direct
-
-    def _build_poetry_dependency_graph(self, lock_path: Path) -> dict[str, list[str]]:
-        """Build a dependency graph from poetry.lock [[package]] entries.
-
-        Returns a mapping of canonical package name -> list of canonical dependency names.
-        """
-        graph: dict[str, list[str]] = {}
-        if not lock_path.exists():
-            return graph
-        try:
-            data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
-        except Exception:
-            return graph
-        packages = data.get("package", [])
-        for package in packages or []:
-            if not isinstance(package, dict):
-                continue
-            name = package.get("name")
-            if not isinstance(name, str):
-                continue
-            canonical = canonicalize_name(name)
-            deps: list[str] = []
-            requires = package.get("dependencies", {})
-            if isinstance(requires, dict):
-                for dep_name in requires:
-                    deps.append(canonicalize_name(dep_name))
-            graph[canonical] = deps
-        return graph
-
-    def _compute_dependency_depths(
+    def _note_projects(
         self,
-        direct_names: set[str],
-        dep_graph: dict[str, list[str]],
-    ) -> tuple[dict[str, int], dict[str, list[str]]]:
-        """BFS from direct dependencies to compute depth and parent_packages."""
-        from collections import deque
+        tomls: list[tuple[Path, dict[str, Any]]],
+        configs: list[tuple[Path, configparser.RawConfigParser]],
+        setups: list[tuple[Path, SetupFile]],
+    ) -> None:
+        names: dict[Path, tuple[Any, Any]] = {}
 
-        depth_map: dict[str, int] = {}
-        parent_map: dict[str, list[str]] = {}
+        def note(path: Path, name: Any, version: Any) -> None:
+            old_name, old_version = names.get(path.parent, (None, None))
+            names[path.parent] = (old_name or name, old_version or version)
 
-        # Initialize direct deps at depth 0
-        queue: deque[str] = deque()
-        for name in direct_names:
-            if name in dep_graph or name in direct_names:
-                depth_map[name] = 0
-                parent_map[name] = []
-                queue.append(name)
+        for path, data in tomls:
+            for table in (_table(data, "project"), _table(data, "tool", "poetry")):
+                note(path, table.get("name"), table.get("version"))
+        for path, config in configs:
+            version = config.get("metadata", "version", fallback="").strip()
+            note(path, config.get("metadata", "name", fallback=None), None if version.startswith(("attr:", "file:")) else version)
+        for path, setup in setups:
+            note(path, _only(setup.argument("name")), _only(setup.argument("version")))
+        for folder, (name, version) in names.items():
+            self.projects[folder] = _Project(
+                folder, name if isinstance(name, str) else None, version if isinstance(version, str) and version else None
+            )
 
-        # BFS to discover transitive deps
-        while queue:
-            current = queue.popleft()
-            current_depth = depth_map[current]
-            for child in dep_graph.get(current, []):
-                if child not in depth_map:
-                    depth_map[child] = current_depth + 1
-                    parent_map[child] = [current]
-                    queue.append(child)
-                else:
-                    # Already visited — add parent if not already tracked
-                    if current not in parent_map.get(child, []):
-                        parent_map.setdefault(child, []).append(current)
+    def _project_of(self, path: Path) -> _Project:
+        """The project that holds a file: the nearest folder above it with a package."""
+        for folder in path.parents:
+            if folder in self.projects:
+                return self.projects[folder]
+            if folder == self.root:
+                break
+        return _Project(self.root, None, None)
 
-        return depth_map, parent_map
+    def _is_own_folder(self, path: Path, target: str) -> bool:
+        """True for ``.`` and for a path to the folder of the project that holds the file."""
+        target = unquote(target.removeprefix("file:").removeprefix("//")) or "."
+        target = _without_extras(target.split("#")[0]) or "."
+        place = os.path.normpath(path.parent / target)
+        # pip reads "." from the folder where it runs, which is the folder of the project.
+        return os.path.normpath(target) == "." or Path(place) == self._project_of(path).folder
 
     # -------------------------
-    # Individual manifest parsers
+    # requirements.txt
     # -------------------------
 
-    def _parse_requirements_txt(self, project_root: Path) -> Iterable[RequirementSpec]:
-        """
-        Parse requirements files from various locations and naming patterns recursively.
-        """
-        results: list[RequirementSpec] = []
+    def _requirements(self, path: Path) -> None:
+        if path in self.files_read:
+            return
+        self.files_read.add(path)
+        text = self.detector.read_text(path)
+        for line in _logical_lines(text) if text else ():
+            self._requirement_line(path, line, "requirements")
 
-        # Collect all requirements files recursively
-        requirements_files = set(project_root.rglob("requirements.txt"))
-        requirements_files.update(project_root.rglob("requirements/*.txt"))
-        requirements_files.update(project_root.rglob("requirements-*.txt"))
+    def _requirement_line(self, path: Path, line: str, label: str, source: str | None = None, **metadata: Any) -> None:
+        # Every pattern below is slow on a long run of spaces.
+        line = " ".join(line.split())
+        # "--hash=..." and other options can follow the package on the same line.
+        text = re.split(r"\s+(?=--?[A-Za-z])", line)[0] if not line.startswith("-") else line
+        is_editable = False
+        option = _OPTION.fullmatch(line) if line.startswith("-") else None
+        if option is None and line.startswith("-"):
+            self.detector.report_problem(path, f"this line is not a requirement: {line[:100]}")
+            return
+        if option:
+            name, value = option.groups()
+            if not name.startswith("--") and len(name) > 2:
+                # "-rbase.txt" is the same as "-r base.txt".
+                value = f"{name[2:]}{line[len(name) :]}"
+                name = name[:2]
+            if name in _FILE_OPTIONS:
+                self._include(path, _unquoted(value))
+                return
+            if name in _EDITABLE_OPTIONS:
+                is_editable = True
+                text = re.split(r"\s+(?=--?[A-Za-z])", value)[0]
+            elif name in _OTHER_OPTIONS:
+                return
+            else:
+                self.detector.report_problem(path, f"LCC does not know this option: {line[:100]}")
+                return
+        text = _unquoted(text)
+        need = None if is_editable else _requirement(text)
+        if need is None and (is_editable or _is_place(text)):
+            if not _URL.match(text) or text.startswith("file:"):
+                if self._is_own_folder(path, text):
+                    return
+            need = _Need(_name_of_place(text), spec=text, in_registry=False)
+        if need is None:
+            loose = _LOOSE.fullmatch(text)
+            if loose is None:
+                self.detector.report_problem(path, f"this line is not a requirement: {line[:100]}")
+                return
+            need = _Need(loose[1], spec=loose[2].strip())
+        need = _with(need, requirement=line, **metadata)
+        self._add(path, label, need, source)
 
-        # Common skip patterns
-        skip_dirs = {".venv", "venv", "site-packages", "node_modules", "__pycache__", ".git"}
+    def _include(self, path: Path, name: str) -> None:
+        if len(name) > LONGEST_PATH:
+            self.detector.report_problem(path, f"it includes a file with a very long name: {name[:100]}")
+            return
+        target = Path(os.path.normpath(path.parent / name))
+        if _URL.match(name) or not (target == self.root or self.root in target.parents):
+            self.detector.report_problem(path, f"it includes {name}, which is outside the scanned folder")
+        elif not os.path.isfile(target):
+            self.detector.report_problem(path, f"it includes {name}, which does not exist")
+        elif not self.detector._is_excluded(target, self.root):
+            self._requirements(target)
 
-        # Parse each file found
-        for path in requirements_files:
-            # Skip if in ignored directory
-            if any(part in skip_dirs for part in path.parts):
-                continue
-            # Skip if in config-excluded directory
-            if self._is_excluded(path, project_root):
-                continue
+    def _included_lists(self, path: Path, names: Any) -> bool:
+        """Read the requirements files that a build setting names. False when it names none."""
+        names = [names] if isinstance(names, str) else names
+        if not isinstance(names, list) or not names:
+            return False
+        for name in names:
+            self._include(path, str(name).strip())
+        return True
 
-            try:
-                content = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
-                continue
+    # -------------------------
+    # setup.py and setup.cfg
+    # -------------------------
 
-            # Determine source label for metadata
-            try:
-                relative_path = path.relative_to(project_root)
-            except ValueError:
-                relative_path = path
-            source_label = str(relative_path)
-
-            for line in content.splitlines():
-                line = line.strip()
-                # Skip empty lines, comments, and -r includes (to avoid duplicates)
-                if not line or line.startswith("#") or line.startswith("-r"):
-                    continue
-                # Skip constraint files (-c) and editable installs (-e) for now
-                if line.startswith("-c") or line.startswith("-e"):
-                    continue
-                try:
-                    req = Requirement(line)
-                except Exception:
-                    continue
-                version = None
-                specifier = str(req.specifier) if req.specifier else None
-                if req.specifier and len(req.specifier) == 1:
-                    operator, value = next(iter(req.specifier._specs))._spec
-                    if operator == "==":
-                        version = value
-                metadata: dict[str, object] = {"requirement": line, "source": source_label}
-                if specifier and not version:
-                    metadata["specifier"] = specifier
-                if req.marker:
-                    metadata["marker"] = str(req.marker)
-                if req.extras:
-                    metadata["extras"] = sorted(req.extras)
-                results.append((req.name, version, metadata))
-
-        return results
-
-    def _parse_setup_py_file(self, path: Path, project_root: Path) -> Iterable[RequirementSpec]:
-        if not path.exists():
-            return []
+    def _read_setup(self, path: Path) -> SetupFile | None:
+        text = self.detector.read_text(path)
+        if text is None:
+            return None
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-        except SyntaxError:
-            return []
+            return SetupFile(text)
+        except (SyntaxError, ValueError, RecursionError, MemoryError) as error:
+            self.detector.report_problem(path, f"it is not valid Python 3 ({getattr(error, 'msg', error)})")
+            return None
 
-        requirements: list[str] = []
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and getattr(getattr(node.func, "id", None), "lower", lambda: "")() == "setup":
-                for keyword in node.keywords:
-                    if keyword.arg == "install_requires":
-                        requirements.extend(self._extract_string_list(keyword.value))
-                    elif keyword.arg == "extras_require":
-                        mapping = self._extract_mapping(keyword.value)
-                        for values in mapping.values():
-                            requirements.extend(values)
-        return [self._requirement_from_string(req, {"section": "setup.py"}) for req in requirements]
+    def _setup(self, path: Path, setup: SetupFile) -> None:
+        if not setup.has_call:
+            # "setup.py" can also be a normal module inside a package.
+            if setup.is_build_script or not (path.parent / "__init__.py").exists():
+                self.detector.report_problem(path, "LCC finds no call of setup() in it")
+            return
+        for label in ("install_requires", "extras_require", "tests_require"):
+            texts, is_complete = setup.argument(label)
+            for line in (line for text in texts for line in _logical_lines(text)):
+                self._requirement_line(path, line, label, section="setup.py")
+            if not is_complete:
+                self.unread.append((path, label))
+            elif label == "install_requires":
+                self.complete.add(path.parent)
 
-    def _parse_pyproject_file(self, path: Path, project_root: Path) -> Iterable[RequirementSpec]:
-        if not path.exists():
-            return []
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-        results: list[RequirementSpec] = []
+    def _read_config(self, path: Path) -> configparser.RawConfigParser | None:
+        text = self.detector.read_text(path)
+        if text is None:
+            return None
+        # A line without "=" is an error. configparser collects those errors too slowly, so LCC looks for them itself.
+        config = configparser.RawConfigParser(strict=False, allow_no_value=True)
+        try:
+            config.read_string(text)
+        except configparser.Error as error:
+            self.detector.report_problem(path, f"it is not a valid settings file ({' '.join(str(error).split())[:200]})")
+            return None
+        broken = next((key for section in config.sections() for key, value in config.items(section) if value is None), None)
+        if broken is not None:
+            self.detector.report_problem(path, f"it is not a valid settings file (this line has no value: {broken[:100]})")
+            return None
+        return config
 
-        project_data = data.get("project", {})
-        if isinstance(project_data, dict):
-            for dep in project_data.get("dependencies", []) or []:
-                results.append(self._requirement_from_string(dep, {"source": "pyproject.toml[project.dependencies]"}))
-            optional = project_data.get("optional-dependencies", {})
-            if isinstance(optional, dict):
-                for group, deps in optional.items():
-                    for dep in deps or []:
-                        results.append(
-                            self._requirement_from_string(dep, {"source": f"pyproject.toml[optional.{group}]"})
-                        )
+    def _config(self, path: Path, config: configparser.RawConfigParser) -> None:
+        # setuptools also takes "install-requires".
+        options = {key.replace("-", "_"): value for key, value in config.items("options")} if config.has_section("options") else {}
+        extras = config.items("options.extras_require") if config.has_section("options.extras_require") else []
+        lists = [(label, options[label]) for label in ("install_requires", "tests_require") if label in options]
+        for label, value in [*lists, *(("extras_require", value) for _, value in extras)]:
+            value = value.strip()
+            if value.startswith("file:"):
+                is_read = self._included_lists(path, [name for name in re.split(r"[,\n]", value.removeprefix("file:")) if name.strip()])
+            else:
+                is_read = not value.startswith("attr:")
+                for line in _config_lines(value) if is_read else ():
+                    self._requirement_line(path, line, label, section="setup.cfg")
+            if not is_read:
+                self.unread.append((path, label))
+            elif label == "install_requires":
+                self.complete.add(path.parent)
 
-        poetry_data = data.get("tool", {}).get("poetry", {})
-        if isinstance(poetry_data, dict):
-            dependencies = poetry_data.get("dependencies", {})
-            results.extend(self._parse_poetry_deps(dependencies, "tool.poetry.dependencies"))
-            dev = poetry_data.get("dev-dependencies", {})
-            results.extend(self._parse_poetry_deps(dev, "tool.poetry.dev-dependencies"))
-            for group_name, group_data in poetry_data.get("group", {}).items():
-                if isinstance(group_data, dict):
-                    results.extend(
-                        self._parse_poetry_deps(
-                            group_data.get("dependencies", {}),
-                            f"tool.poetry.group.{group_name}",
-                        )
-                    )
+    # -------------------------
+    # pyproject.toml, Pipfile and poetry.lock
+    # -------------------------
 
-        return results
+    def _pyproject(self, path: Path, data: dict[str, Any]) -> None:
+        name = self._relative(path)
+        project = _table(data, "project")
+        places: dict[str, Any] = {canonicalize_name(key): value for key, value in _table(data, "tool", "uv", "sources").items()}
+        groups = {"project.dependencies": project.get("dependencies")}
+        groups |= {f"optional.{key}": value for key, value in _table(project, "optional-dependencies").items()}
+        groups |= {f"dependency-groups.{key}": value for key, value in _table(data, "dependency-groups").items()}
+        tool = _table(data, "tool")
+        groups |= {f"tool.{key}.dev-dependencies": _table(tool, key).get("dev-dependencies") for key in ("uv", "rye")}
+        groups |= {f"tool.pdm.dev-dependencies.{key}": value for key, value in _table(tool, "pdm", "dev-dependencies").items()}
+        groups["tool.flit.metadata.requires"] = _table(tool, "flit", "metadata").get("requires")
+        for key, value in _table(tool, "hatch", "envs").items():
+            for entry in ("dependencies", "extra-dependencies") if isinstance(value, dict) else ():
+                groups[f"tool.hatch.envs.{key}.{entry}"] = value.get(entry)
+        for label, lines in groups.items():
+            if lines is not None and not isinstance(lines, list):
+                self.detector.report_problem(path, f'"{label}" is not a list of packages')
+            for line in lines if isinstance(lines, list) else ():
+                if isinstance(line, str):
+                    self._pyproject_line(path, line, label, f"{name}[{label}]", places)
+                elif not (isinstance(line, dict) and "include-group" in line):
+                    # {include-group = "test"} repeats another group of the same table.
+                    self.detector.report_problem(path, f'"{label}" has an entry that is not a package: {str(line)[:100]}')
+        if _table(tool, "pixi"):
+            self.unread.append((path, "tool.pixi"))
 
-    def _parse_poetry_deps(self, dependencies: MutableMapping[str, object], section: str) -> Iterable[RequirementSpec]:
-        results: list[RequirementSpec] = []
-        for name, value in (dependencies or {}).items():
+        poetry = _table(data, "tool", "poetry")
+        if poetry.get("dependencies"):
+            self.complete.add(path.parent)
+        dynamic = project.get("dynamic")
+        for key in ("dependencies", "optional-dependencies"):
+            if isinstance(dynamic, list) and key in dynamic:
+                settings = _table(data, "tool", "setuptools", "dynamic", key)
+                named = [settings] if key == "dependencies" else [item for item in settings.values() if isinstance(item, dict)]
+                if not [True for item in named if self._included_lists(path, item.get("file"))] and path.parent not in self.complete:
+                    self.unread.append((path, f"dynamic {key}"))
+
+        tables = {"tool.poetry.dependencies": poetry.get("dependencies"), "tool.poetry.dev-dependencies": poetry.get("dev-dependencies")}
+        for key, group in _table(poetry, "group").items():
+            tables[f"tool.poetry.group.{key}"] = group.get("dependencies") if isinstance(group, dict) else None
+        for label, table in tables.items():
+            self._poetry_table(path, table, label, label)
+
+    def _pyproject_line(self, path: Path, line: str, label: str, source: str, places: Mapping[str, Any]) -> None:
+        need = _requirement(line)
+        place = places.get(canonicalize_name(need.name)) if need else None
+        entries = place if isinstance(place, list) else [place]
+        address = next((f"{key}: {item[key]}" for item in entries if isinstance(item, dict) for key in _LOCAL_KEYS if item.get(key)), None)
+        if need and address:
+            self._add(path, label, _Need(need.name, spec=address, in_registry=False, metadata=need.metadata), source)
+        else:
+            self._requirement_line(path, line, label, source)
+
+    def _poetry_table(self, path: Path, table: Any, label: str, source: str | None, **metadata: Any) -> None:
+        if table is not None and not isinstance(table, dict):
+            self.detector.report_problem(path, f'"{label}" is not a table of packages')
+        for name, value in table.items() if isinstance(table, dict) else ():
             if name.lower() == "python":
                 continue
-            if isinstance(value, str):
-                results.append(self._requirement_from_string(f"{name} {value}", {"source": section}))
-            elif isinstance(value, dict):
-                version = value.get("version")
-                extras = value.get("extras") or []
-                markers = value.get("markers")
-                metadata: dict[str, object] = {"source": section}
-                if extras:
-                    metadata["extras"] = extras
-                if markers:
-                    metadata["marker"] = markers
-                if isinstance(value.get("license"), str):
-                    metadata["license"] = value["license"]
-                req_str = f"{name} {version}" if isinstance(version, str) else name
-                results.append(self._requirement_from_string(req_str, metadata))
-        return results
+            # A list holds one entry per platform or Python version.
+            for entry in value if isinstance(value, list) else [value]:
+                need = self._poetry_need(path, name, entry)
+                if need:
+                    self._add(path, label, _with(need, **metadata), source)
 
-    def _parse_pipfile_file(self, path: Path, project_root: Path) -> Iterable[RequirementSpec]:
-        if not path.exists():
-            return []
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-        packages = data.get("packages", {})
-        dev_packages = data.get("dev-packages", {})
-        results: list[RequirementSpec] = []
-        for section_name, deps in (("packages", packages), ("dev-packages", dev_packages)):
-            for name, value in deps.items():
-                metadata: dict[str, object] = {"section": section_name}
-                if isinstance(value, str):
-                    results.append(self._requirement_from_string(f"{name} {value}", metadata))
-                elif isinstance(value, dict):
-                    version = value.get("version")
-                    if version:
-                        results.append(self._requirement_from_string(f"{name} {version}", metadata))
-                    else:
-                        results.append((name, None, metadata))
-        return results
+    def _poetry_need(self, path: Path, name: str, entry: Any) -> _Need | None:
+        if not isinstance(entry, dict):
+            version, spec = _poetry_version(str(entry))
+            return _Need(name, version, spec)
+        metadata = {key: entry[key] for key in ("extras", "license") if entry.get(key)}
+        if entry.get("markers"):
+            metadata["marker"] = entry["markers"]
+        address = next((key for key in _LOCAL_KEYS if entry.get(key)), None)
+        if address is None:
+            version, spec = _poetry_version(str(entry.get("version") or "*"))
+            return _Need(name, version, spec, metadata=metadata)
+        if address == "path" and self._is_own_folder(path, str(entry["path"])):
+            return None
+        return _Need(name, spec=f"{address}: {entry[address]}", in_registry=False, metadata=metadata)
 
-    def _parse_poetry_lock_file(self, path: Path, project_root: Path) -> Iterable[RequirementSpec]:
-        if not path.exists():
-            return []
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-        packages = data.get("package", [])
-        results: list[RequirementSpec] = []
-        for package in packages or []:
-            if not isinstance(package, dict):
-                continue
-            name = package.get("name")
-            version = package.get("version")
+    def _pipfile(self, path: Path) -> None:
+        data = self.detector.read_toml(path)
+        for section, table in data.items() if data else ():
+            if section not in _PIPFILE_SETTINGS:
+                self._poetry_table(path, table, section, None, section=section)
+
+    def _poetry_lock(self, path: Path) -> None:
+        data = self.detector.read_toml(path)
+        packages = data.get("package") if data else None
+        for package in packages if isinstance(packages, list) else ():
+            name, version = package.get("name"), package.get("version")
             if not isinstance(name, str) or not isinstance(version, str):
+                self.detector.report_problem(path, f"this package has no name or no version: {str(name)[:100]}")
                 continue
-            metadata: dict[str, object] = {"source": "poetry.lock"}
-            if isinstance(package.get("license"), str):
-                metadata["license"] = package["license"]
-            if isinstance(package.get("category"), str):
-                metadata["category"] = package["category"]
-            results.append((name, version, metadata))
-        return results
-
-    def _parse_environment_yml_file(self, path: Path, project_root: Path) -> Iterable[RequirementSpec]:
-        if not path.exists():
-            return []
-        content = path.read_text(encoding="utf-8")
-        results: list[RequirementSpec] = []
-        in_dependencies = False
-        in_pip = False
-        # Skip conda meta-packages that aren't real PyPI packages
-        conda_skip = {"python", "pip", "conda", "setuptools", "wheel"}
-        for raw_line in content.splitlines():
-            line = raw_line.rstrip()
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            indent = len(line) - len(stripped)
-            if stripped.startswith("dependencies:"):
-                in_dependencies = True
-                in_pip = False
-                continue
-            if not in_dependencies:
-                continue
-            if stripped.startswith("- "):
-                value = stripped[2:].strip()
-                if value.endswith(":"):
-                    in_pip = value[:-1] == "pip"
-                    continue
-                if in_pip and indent >= 4:
-                    results.append(self._requirement_from_string(value, {"section": "environment.yml[pip]"}))
-                else:
-                    in_pip = False
-                    name, version = self._split_environment_dependency(value)
-                    # Skip conda meta-packages
-                    if name.lower() in conda_skip:
-                        continue
-                    results.append((name, version, {"channel": "conda"}))
-            elif indent <= 2:
-                in_pip = False
-        return results
-
-    def _parse_local_metadata(self, project_root: Path) -> Iterable[RequirementSpec]:
-        """
-        Parse local Python package metadata.
-
-        NOTE: This scans installed packages (.dist-info, .whl, .egg files).
-        For source code scans (GitHub repos), these are typically unwanted as they
-        represent installed dependencies, not declarations.
-
-        This method now skips common virtual environment and installed package
-        directories to avoid scanning installed libraries in source repos.
-        """
-        results: list[RequirementSpec] = []
-
-        # Common directories to skip (virtual envs, build artifacts, node_modules-like patterns)
-        skip_patterns = {
-            "venv", ".venv", "env", ".env",  # Virtual environments
-            "site-packages", "dist-packages",  # Installed packages
-            "__pycache__", ".tox", ".pytest_cache",  # Build/test artifacts
-            "build", "dist", ".eggs",  # Build outputs
-            "node_modules",  # JS dependencies (sometimes in mixed repos)
-        }
-
-        def should_skip_path(path: Path) -> bool:
-            """Check if path contains any skip patterns in its parents."""
-            return any(parent.name in skip_patterns for parent in path.parents)
-
-        # Skip scanning .dist-info and PKG-INFO files (they represent installed packages)
-        # Uncomment the lines below if you need to scan installed packages
-        # (e.g., for Docker images or deployed code)
-
-        # metadata_files = list(project_root.glob("**/*.dist-info/METADATA")) + list(project_root.glob("**/PKG-INFO"))
-        # for metadata_path in metadata_files:
-        #     if should_skip_path(metadata_path):
-        #         continue
-        #     metadata = Parser().parsestr(metadata_path.read_text(encoding="utf-8", errors="ignore"))
-        #     name = metadata.get("Name")
-        #     version = metadata.get("Version")
-        #     license_expression = metadata.get("License-Expression") or metadata.get("License")
-        #     if not name or not version:
-        #         continue
-        #     details: Dict[str, object] = {"source": str(metadata_path)}
-        #     if license_expression:
-        #         details["license"] = license_expression.strip()
-        #     classifiers = [value for key, value in metadata.items() if key == "Classifier" and "License" in value]
-        #     if classifiers:
-        #         details["classifiers"] = classifiers
-        #     results.append((name, version, details))
-
-        # Skip scanning .whl and .egg files (they represent packaged/installed code)
-        # for archive_path in project_root.glob("**/*.whl"):
-        #     if should_skip_path(archive_path):
-        #         continue
-        #     results.extend(self._extract_archive_metadata(archive_path))
-        # for archive_path in project_root.glob("**/*.egg"):
-        #     if should_skip_path(archive_path):
-        #         continue
-        #     results.extend(self._extract_archive_metadata(archive_path))
-
-        return results
+            kind = _table(package, "source").get("type")
+            metadata = {key: package[key] for key in ("license", "category") if isinstance(package.get(key), str)}
+            in_registry = kind not in _LOCAL_LOCK_TYPES
+            spec = None if in_registry else f"{kind}: {_table(package, 'source').get('url', '')}"
+            self._add(path, "packages", _Need(name, version if in_registry else None, spec, in_registry, metadata), is_direct=False)
+            self.children[canonicalize_name(name)] = [canonicalize_name(child) for child in _table(package, "dependencies")]
 
     # -------------------------
-    # Helpers
+    # environment.yml
     # -------------------------
 
-    def _extract_string_list(self, node: ast.AST) -> list[str]:
-        values: list[str] = []
-        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-            for element in node.elts:
-                if isinstance(element, ast.Constant) and isinstance(element.value, str):
-                    values.append(element.value)
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            values.append(node.value)
-        return values
+    def _environment(self, path: Path) -> None:
+        documents = self.detector.read_yaml(path) or [None]
+        if len(documents) > 1:
+            self.detector.report_problem(path, "it has more than one document")
+        data = documents[0]
+        entries = data.get("dependencies") if isinstance(data, dict) else None
+        if entries and not isinstance(entries, list):
+            self.detector.report_problem(path, '"dependencies" is not a list of packages')
+        for entry in entries if isinstance(entries, list) else ():
+            if isinstance(entry, dict):
+                lines = entry.get("pip")
+                if set(entry) != {"pip"} or not (isinstance(lines, list) or not lines):
+                    self.detector.report_problem(path, f"LCC cannot read this entry: {str(entry)[:100]}")
+                for line in lines if isinstance(lines, list) else ():
+                    for part in _logical_lines(str(line)):
+                        self._requirement_line(path, part, "pip", section=f"{path.name}[pip]")
+                continue
+            match = _CONDA.fullmatch(str(entry).strip())
+            if match is None:
+                self.detector.report_problem(path, f"this line is not a package: {str(entry)[:100]}")
+            elif match[1].lower() not in _CONDA_TOOLS:
+                version, spec = _conda_version(match[2])
+                # PyPI can have another project under the name of a conda package, for example "ffmpeg".
+                self._add(path, "dependencies", _Need(match[1], version, spec, in_registry=False, metadata={"channel": "conda"}))
 
-    def _extract_mapping(self, node: ast.AST) -> dict[str, list[str]]:
-        mapping: dict[str, list[str]] = defaultdict(list)
-        if not isinstance(node, (ast.Dict,)):
-            return mapping
-        for key, value in zip(node.keys, node.values, strict=False):
-            if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                mapping[key.value].extend(self._extract_string_list(value))
-        return mapping
 
-    def _requirement_from_string(self, requirement: str, metadata: MutableMapping[str, object] | None = None) -> RequirementSpec:
-        try:
-            req = Requirement(requirement)
-        except Exception:
-            return (requirement.split()[0], None, dict(metadata) if metadata else {})
-        version = None
-        if req.specifier and len(req.specifier) == 1:
-            operator, value = next(iter(req.specifier._specs))._spec
-            if operator == "==":
-                version = value
-        elif req.specifier and "==" in str(req.specifier):
-            possibilities = [spec for spec in req.specifier if spec.operator == "=="]
-            if possibilities:
-                version = possibilities[0].version
-        data: dict[str, object] = dict(metadata or {})
-        if req.marker:
-            data["marker"] = str(req.marker)
-        if req.extras:
-            data["extras"] = sorted(req.extras)
-        if req.specifier and not version:
-            data["specifier"] = str(req.specifier)
-        return (req.name, version, data)
+def _table(data: dict[str, Any], *keys: str) -> dict[str, Any]:
+    """A table inside ``data``. Empty when it is missing or something else."""
+    value: Any = data
+    for key in keys:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value if isinstance(value, dict) else {}
 
-    def _split_environment_dependency(self, spec: str) -> tuple[str, str | None]:
-        if "=" not in spec:
-            return spec, None
-        name, _, version = spec.partition("=")
-        if version.startswith("="):
-            version = version[1:]
-        return name, version or None
 
-    def _extract_archive_metadata(self, archive_path: Path) -> Iterable[RequirementSpec]:
-        results: list[RequirementSpec] = []
-        try:
-            with zipfile.ZipFile(archive_path, "r") as archive:
-                metadata_name = next(
-                    (name for name in archive.namelist() if name.endswith("METADATA") or name.endswith("PKG-INFO")),
-                    None,
-                )
-                if not metadata_name:
-                    return results
-                with archive.open(metadata_name) as handle:
-                    metadata = Parser().parsestr(handle.read().decode("utf-8", errors="ignore"))
-        except zipfile.BadZipFile:
-            return results
-        name = metadata.get("Name")
-        version = metadata.get("Version")
-        license_expression = metadata.get("License-Expression") or metadata.get("License")
-        if not name or not version:
-            return results
-        details: dict[str, object] = {"source": str(archive_path)}
-        if license_expression:
-            details["license"] = license_expression.strip()
-        classifiers = [value for key, value in metadata.items() if key == "Classifier" and "License" in value]
-        if classifiers:
-            details["classifiers"] = classifiers
-        results.append((name, version, details))
-        return results
+def _unquoted(text: str) -> str:
+    text = text.strip()
+    return text[1:-1] if len(text) > 1 and text[0] == text[-1] and text[0] in "\"'" else text
+
+
+def _only(argument: tuple[list[str], bool]) -> str | None:
+    texts, is_complete = argument
+    return texts[0] if is_complete and len(set(texts)) == 1 else None
+
+
+def _with(need: _Need, **metadata: Any) -> _Need:
+    return _Need(need.name, need.version, need.spec, need.in_registry, {**need.metadata, **metadata})
+
+
+def _logical_lines(text: str) -> Iterator[str]:
+    """The lines of a requirements file without comments. A backslash joins a line with the next one."""
+    parts: list[str] = []
+    for line in [*text.splitlines(), ""]:
+        is_comment = line.lstrip().startswith("#")
+        if line.endswith("\\") and not is_comment:
+            parts.append(line[:-1])
+            continue
+        whole = re.sub(r"(?:^|\s)#.*", "", "".join([*parts, "" if is_comment else line])).strip()
+        parts = []
+        if whole:
+            yield whole
+
+
+def _config_lines(value: str) -> list[str]:
+    """The requirements in a value of setup.cfg: one in each line, or "a; b" in a single line."""
+    lines = list(_logical_lines(value))
+    return lines if "\n" in value or not lines or _requirement(lines[0]) else [part.strip() for part in lines[0].split(";") if part.strip()]
+
+
+def _requirement(text: str) -> _Need | None:
+    try:
+        requirement = Requirement(text)
+    except InvalidRequirement:
+        return None
+    metadata: dict[str, Any] = {}
+    if requirement.marker:
+        metadata["marker"] = str(requirement.marker)
+    if requirement.extras:
+        metadata["extras"] = sorted(requirement.extras)
+    if requirement.url:
+        return _Need(requirement.name, spec=requirement.url, in_registry=False, metadata=metadata)
+    pins = [item.version for item in requirement.specifier if item.operator in {"==", "==="} and not item.version.endswith(".*")]
+    return _Need(requirement.name, pins[0] if pins else None, None if pins else str(requirement.specifier) or None, metadata=metadata)
+
+
+def _is_place(text: str) -> bool:
+    """True for a URL, a folder or a package file."""
+    path = _without_extras(text.split("#")[0].split(";")[0])
+    return bool(_URL.match(text) or text.startswith((".", "~", "git@")) or "/" in path or "\\" in path or _ARCHIVE.search(path))
+
+
+def _without_extras(text: str) -> str:
+    """ "./foo[dev]" is the folder "./foo"."""
+    text = text.strip()
+    return text.rpartition("[")[0].strip() if text.endswith("]") and "[" in text else text
+
+
+def _name_of_place(text: str) -> str:
+    """The package that a URL or path holds, as far as its text says so."""
+    egg = re.search(r"[#&]egg=([\w.-]+)", text)
+    if egg:
+        return egg[1]
+    text = _without_extras(text.split("#")[0].split(" ;")[0])
+    path = unquote(urlsplit(text).path if _URL.match(text) else text).replace("\\", "/").rstrip("/")
+    last = path.rpartition("/")[2]
+    if last.lower().endswith(".whl"):
+        return last.split("-")[0]
+    if _ARCHIVE.search(last):
+        return re.sub(r"-\d.*", "", _ARCHIVE.sub("", last)) or last
+    # "repo.git@v1.0" is the repository "repo" at a tag.
+    last = (last.split("@")[0] or last).removesuffix(".git")
+    return last if last.strip(".") else text
+
+
+def _poetry_version(text: str) -> tuple[str | None, str | None]:
+    """The exact version or the range of a Poetry or Pipfile entry. A plain number is exact."""
+    text = text.strip()
+    exact = re.fullmatch(r"(?:={2,3}\s*)?v?(\d[\w.!+-]*)", text)
+    if exact and not exact[1].endswith("."):
+        return exact[1], None
+    return None, None if text in {"", "*"} else text
+
+
+def _conda_version(text: str) -> tuple[str | None, str | None]:
+    """The exact version or the range of a conda entry. ``=1.26.0`` is exact, and ``=1.26`` is any 1.26 release."""
+    text = text.strip()
+    match = re.fullmatch(r"(={0,2})\s*(\d[\w.!+]*)(?:\s*=\s*\S+|\s+\S+)?", text)
+    if match and (match[1] != "=" or match[2].count(".") >= 2):
+        return match[2], None
+    return None, None if text in {"", "*"} else text

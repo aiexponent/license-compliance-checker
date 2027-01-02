@@ -14,18 +14,158 @@
 
 """
 JavaScript ecosystem detector implementation.
+
+Three kinds of components come out of it: a package of the scanned project, a
+package from a registry, and a package that no registry has under that name
+(a local path, git, a URL or an alias). Only the second kind is looked up.
 """
 
 from __future__ import annotations
 
-import json
-from collections.abc import Iterable, MutableMapping, Sequence
+import fnmatch
+import os
+import re
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlsplit
 
-from lcc.detection.base import Detector
+from lcc.detection.base import Detector, dependency_depths
 from lcc.models import Component, ComponentType
+from lcc.resolution.assets import NO_REGISTRY_KEY, PROJECT_KEY
+from lcc.resolution.filesystem import DECLARED_KEY
+from lcc.resolution.registries import all_of, npm_licenses
 
-DependencySpec = tuple[str, str | None, dict[str, object]]
+_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+# Build output can hold copies of a manifest.
+_OUTPUT_FOLDERS = ("dist", "build", "coverage")
+_EXACT = re.compile(r"[=v\s]*(\d+\.\d+\.\d+(?:-[\w.-]+)?)(?:\+[\w.-]+)?")
+_ANY = frozenset({"", "*", "x", "X", "latest"})
+# A range or a tag, such as "^1.2 || >=3 <4" and "next". Everything else is an address, a path or an alias.
+_RANGE = re.compile(r"[\w*~^<>=|+-][\w.*~^<>=|+\s-]*")
+# A longer text is no range and no path.
+_LONGEST = 1000
+_MOST_PATTERNS = 1000
+# The inner braces of a pattern such as "packages/{a,b}".
+_BRACES = re.compile(r"\{([^{},]*+(?:,[^{},]*+)++)\}")
+# The path of a folder in package-lock.json. No system has longer ones.
+_LONGEST_PLACE = 4096
+_ARCHIVE = (".tgz", ".tar.gz", ".tar")
+_LOCAL = re.compile(r"(?:workspace|link|file|portal):|\.{0,2}/|~/|[a-zA-Z]:\\")
+# The name that JSR packages have for npm. The npm registry does not have them.
+_JSR = "@jsr/"
+# Another name, a catalog and a patch. The lockfile says which package of the registry it is.
+_NAMED = ("npm:", "catalog:", "patch:")
+# The package at the end of a key in "overrides", such as "foo", "foo@^1", "a>foo" and "**/foo".
+_OVERRIDE = re.compile(r"(?:.*[>/])?((?<![^/>])@[^/>@]+/[^/>@]+|[^/>@]+)(?:@[^>]*)?")
+_LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml")
+# Lists that LCC does not read yet.
+_UNREAD = ("bun.lock", "bun.lockb", "deno.json", "deno.jsonc", "deno.lock", "package.yaml", "package.json5")
+
+
+@dataclass
+class _Locked:
+    """One package that a lockfile pins."""
+
+    name: str
+    version: str | None
+    metadata: dict[str, Any]
+    is_registry: bool = True
+    # The folder that the entry points at, when it is a package on disk.
+    folder: Path | None = None
+
+
+@dataclass
+class _Lock:
+    """What one lockfile says."""
+
+    path: Path
+    packages: list[_Locked] = field(default_factory=list)
+    # Folder (None for all), name and range as in package.json -> the package that it stands for.
+    ranges: dict[tuple[Path | None, str, str], _Locked] = field(default_factory=dict)
+    # Version 1 of package-lock.json does not record the ranges. This is name -> package of its own folder.
+    top: dict[str, _Locked] = field(default_factory=dict)
+    direct: set[str] = field(default_factory=set)
+    children: dict[str, list[str]] = field(default_factory=dict)
+
+    def find(self, folder: Path, name: str, spec: str) -> _Locked | None:
+        if folder != self.path.parent and self.path.parent not in folder.parents:
+            return None
+        package = self.top.get(name) if folder == self.path.parent else None
+        if package and package.version and (fits(spec, package.version) or spec.startswith(f"npm:{package.name}@")):
+            return package
+        # Yarn writes "npm:" before every range.
+        spec = spec.removeprefix("npm:")
+        return self.ranges.get((folder, name, spec)) or self.ranges.get((None, name, spec))
+
+    def note_range(self, folder: Path | None, name: str, spec: str, package: _Locked) -> None:
+        self.ranges[(folder, name, spec.removeprefix("npm:"))] = package
+
+
+class _Workspace:
+    """A folder whose packages get each other from disk, and the patterns for the folders of those packages."""
+
+    def __init__(self, top: Path, patterns: list[str]) -> None:
+        self.top = top
+        self.patterns = patterns
+        self._members: dict[Path, bool] = {}
+
+    def links(self, folder: Path, target: Path) -> bool:
+        """True when the package in ``folder`` gets the one in ``target`` from disk. The package at the top is not such a target."""
+        return folder != target and self._has(target) and (folder == self.top or self._has(folder))
+
+    def _has(self, folder: Path) -> bool:
+        if folder not in self._members:
+            parts = folder.relative_to(self.top).parts if self.top in folder.parents else ()
+            is_member = False
+            for pattern in self.patterns if parts else ():
+                if is_member is pattern.startswith("!") and _matches(pattern.removeprefix("!"), parts):
+                    is_member = not is_member
+            self._members[folder] = is_member
+        return self._members[folder]
+
+
+def _workspace_patterns(data: dict[str, Any], settings: dict[str, Any]) -> list[str]:
+    """``workspaces`` in package.json. pnpm has its own list, and uses it for a plain range only when a setting says so.
+
+    The list in lerna.json does not count, because Lerna itself does not link packages. The same setting in .npmrc
+    does not count, because pnpm 11 does not read it there.
+    """
+    found = data.get("workspaces")
+    found = found.get("packages") if isinstance(found, dict) else found
+    if str(settings.get("linkWorkspacePackages", ""))[:10].lower() in {"true", "deep"}:
+        found = settings.get("packages")
+    return _without_braces([item for item in found if isinstance(item, str) and len(item) <= _LONGEST]) if isinstance(found, list) else []
+
+
+def _without_braces(patterns: list[str]) -> list[str]:
+    """``packages/{a,b}`` as ``packages/a`` and ``packages/b``. No pattern at all when there are too many, so each package is looked up."""
+    found: list[str] = []
+    rest = patterns[::-1]
+    while rest:
+        pattern = rest.pop()
+        braces = _BRACES.search(pattern)
+        if braces:
+            rest += [pattern[: braces.start()] + word + pattern[braces.end() :] for word in reversed(braces[1].split(","))]
+        else:
+            found.append(pattern)
+        if len(found) + len(rest) > _MOST_PATTERNS:
+            return []
+    return found
+
+
+def _matches(pattern: str, parts: Sequence[str]) -> bool:
+    """True when a pattern such as ``packages/*`` or ``libs/**`` names the folder."""
+    places = {0}
+    for word in pattern.removeprefix("./").strip("/").split("/"):
+        if word == "**":
+            places = set(range(min(places), len(parts) + 1))
+        else:
+            places = {place + 1 for place in places if place < len(parts) and fnmatch.fnmatchcase(parts[place], word)}
+        if not places:
+            return False
+    return len(parts) in places
 
 
 class JavaScriptDetector(Detector):
@@ -36,529 +176,569 @@ class JavaScriptDetector(Detector):
     def __init__(self) -> None:
         super().__init__(name="javascript")
 
-    def supports(self, project_root: Path) -> bool:  # pragma: no cover - simple predicate
-        manifests = ["package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml"]
-        if any((project_root / manifest).exists() for manifest in manifests):
-            return True
-        # Recursive check
-        for manifest in manifests:
-             try:
-                 if next(project_root.rglob(f"**/{manifest}"), None):
-                     return True
-             except (OSError, PermissionError):
-                 continue
-        return False
+    def supports(self, project_root: Path) -> bool:
+        return bool(self.find(project_root, "package.json", *_LOCKFILES, *_UNREAD))
 
     def discover(self, project_root: Path) -> Sequence[Component]:
-        registry: dict[tuple[str, str], Component] = {}
-        # Track direct dependency names from package.json manifests
-        manifest_direct_names: set[str] = set()
+        components: dict[tuple[str, str, str], Component] = {}
 
-        def register(name: str, version: str | None, metadata: MutableMapping[str, object]) -> None:
-            source = metadata.pop("source", "unknown")
-            normalized_version = version or "*"
-            key = (name, normalized_version)
-            if key not in registry:
-                registry[key] = Component(
-                    type=ComponentType.JAVASCRIPT,
-                    name=name,
-                    version=normalized_version,
-                    metadata={"sources": []},
+        def add(kind: str, name: str, version: str, source: dict[str, Any], place: str = "") -> Component:
+            key = (kind, place or name, version)
+            if key not in components:
+                components[key] = Component(
+                    type=ComponentType.JAVASCRIPT, name=name, version=version, metadata={"sources": [], "project_root": str(project_root)}
                 )
-                registry[key].metadata["project_root"] = str(project_root)
-            component = registry[key]
-            source_entry: dict[str, object] = {"source": source}
-            if metadata:
-                source_entry.update(metadata)
-                licenses = component.metadata.setdefault("licenses", set())
-                if isinstance(licenses, set):
-                    license_value = metadata.get("license")
-                    if isinstance(license_value, str):
-                        licenses.add(license_value)
-                    extra_licenses = metadata.get("licenses")
-                    if isinstance(extra_licenses, list):
-                        for extra in extra_licenses:
-                            if isinstance(extra, str):
-                                licenses.add(extra)
-            source_entry["project_root"] = str(project_root)
-            component.metadata["sources"].append(source_entry)
+                if kind == "local":
+                    components[key].metadata[NO_REGISTRY_KEY] = True
+            components[key].metadata["sources"].append({**source, "project_root": str(project_root)})
+            return components[key]
 
-        # Helper to find files recursively, excluding common ignored dirs
-        skip_dirs = {".git", "node_modules", "dist", "build", "coverage"}
-        def find_files(filename: str) -> Iterable[Path]:
-            # Simple rglob includes ignored dirs, we should filter
-            # But detectors usually do robust checking. For now rglob is fine, we filter in loop
-            return project_root.rglob(filename)
+        manifests: dict[Path, dict[str, Any]] = {}
+        for path in self.find(project_root, "package.json", skip=_OUTPUT_FOLDERS):
+            data = self.read_json(path)
+            if data is not None:
+                manifests[path.parent] = data
 
-        # package.json — collect direct dependency names
-        for path in find_files("package.json"):
-            if any(part in skip_dirs for part in path.parts):
-                 continue
-            if self._is_excluded(path, project_root):
-                 continue
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            relative_source = str(path.relative_to(project_root))
-            for spec in self._parse_package_json(data, relative_source):
-                register(*spec)
-            # Collect direct dep names from manifest sections
-            for section in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
-                deps = data.get(section, {})
-                if isinstance(deps, dict):
-                    manifest_direct_names.update(deps.keys())
+        self.report_unread_files(project_root, *_UNREAD, read=set(manifests), skip=_OUTPUT_FOLDERS)
+        for path in self.find(project_root, "package.json"):
+            if path.parent not in manifests and not set(_OUTPUT_FOLDERS).isdisjoint(path.relative_to(project_root).parts[:-1]):
+                self.coverage_warnings.append(f"{path.relative_to(project_root).as_posix()}: LCC does not read packages in a folder for build output.")
+        settings = self._read_settings(project_root)
+        catalogs = _catalogs(manifests, settings)
+        workspaces = [_Workspace(folder, patterns) for folder in {**manifests, **settings} if (patterns := _workspace_patterns(manifests.get(folder, {}), settings.get(folder, {})))]
 
-        # package-lock.json — parse and build dep graph
-        lock_dep_graph: dict[str, list[str]] = {}
-        lock_root_deps: set[str] = set()
-        for path in find_files("package-lock.json"):
-            if any(part in skip_dirs for part in path.parts): continue
-            if self._is_excluded(path, project_root): continue
-            for spec in self._parse_package_lock_file(path, project_root):
-                register(*spec)
-            # Build dependency graph from lock file
-            root_deps, dep_graph = self._build_npm_dependency_graph(path)
-            lock_root_deps.update(root_deps)
-            lock_dep_graph.update(dep_graph)
+        # The packages of the project come first, because others can point at them.
+        own: dict[Path, Component] = {}
+        for folder, data in manifests.items():
+            if isinstance(data.get("name"), str) and data["name"]:
+                own[folder] = self._project_package(project_root, folder, data, add)
 
-        for path in find_files("yarn.lock"):
-            if any(part in skip_dirs for part in path.parts): continue
-            if self._is_excluded(path, project_root): continue
-            for spec in self._parse_yarn_lock_file(path, project_root):
-                register(*spec)
+        locks = [lock for path in self.find(project_root, *_LOCKFILES, skip=_OUTPUT_FOLDERS) if (lock := self._read_lock(path))]
+        from_registry: set[str] = set()
+        for lock in locks:
+            for package in lock.packages:
+                if package.folder is not None and (package.folder in manifests or self._is_excluded(package.folder, project_root)):
+                    continue
+                from_registry |= {package.name} if package.is_registry else set()
+                source = {"source": lock.path.relative_to(project_root).as_posix(), **package.metadata}
+                add("registry" if package.is_registry else "local", package.name, package.version or "*", source)
 
-        for path in find_files("pnpm-lock.yaml"):
-            if any(part in skip_dirs for part in path.parts): continue
-            if self._is_excluded(path, project_root): continue
-            for spec in self._parse_pnpm_lock_file(path, project_root):
-                 register(*spec)
+        direct = {name for lock in locks for name in lock.direct}
+        for folder, data in manifests.items():
+            tables = [(section, self.read_table(folder / "package.json", data, section)) for section in _SECTIONS]
+            # A lockfile already has the result of the overrides.
+            if not any(folder == lock.path.parent or lock.path.parent in folder.parents for lock in locks):
+                tables += [("overrides", {name: spec}) for name, spec in _overrides(data, settings.get(folder, {}))]
+            tables.append(("configDependencies", _config_dependencies(data, settings.get(folder, {}))))
+            for section, table in tables:
+                for name, value in table.items():
+                    direct.add(name)
+                    spec = value.get("version") if isinstance(value, dict) else value
+                    if not isinstance(spec, str):
+                        self.report_problem(folder / "package.json", f'the version of "{name[:100]}" in "{section}" is not a text')
+                        spec = "an unknown version"
+                    spec = " ".join(spec.split())
+                    source = {"source": (folder / "package.json").relative_to(project_root).as_posix(), "section": section, "specifier": spec}
+                    locked = next((found for lock in locks if (found := lock.find(folder, name, spec))), None)
+                    target = own.get(locked.folder) if locked and locked.folder else None
+                    target = target or self._own_package(project_root, folder, name, spec, own, from_registry, workspaces)
+                    if target is not None:
+                        target.metadata["sources"].append({**source, "project_root": str(project_root)})
+                        continue
+                    # A lockfile that takes "github:me/foo" from the registry does not prove that it is the same package.
+                    is_same = locked is not None and (not locked.is_registry or _is_registry_spec(spec) or spec.startswith(_NAMED))
+                    if locked is not None and locked.folder is None and is_same:
+                        component = add("registry" if locked.is_registry else "local", locked.name, locked.version or "*", source)
+                        if not locked.is_registry:
+                            component.metadata["version_spec"] = spec
+                        continue
+                    if spec.startswith("catalog:"):
+                        spec = _from_catalog(catalogs, folder, name, spec)
+                    if not _is_registry_spec(spec) or name.startswith(_JSR):
+                        component = add("local", name, "*", source)
+                        component.metadata["version_spec"] = spec
+                        continue
+                    exact = _EXACT.fullmatch(spec)
+                    component = add("registry", name, exact[1] if exact else "*", source)
+                    if not exact and spec not in _ANY:
+                        component.metadata.setdefault("version_spec", spec)
 
-        # Merge lock root deps into manifest direct names
-        manifest_direct_names.update(lock_root_deps)
+        self._add_depths(components.values(), direct, locks)
+        return list(components.values())
 
-        # Compute depths from the npm dependency graph
-        depth_map: dict[str, int] = {}
-        parent_map: dict[str, list[str]] = {}
-        if lock_dep_graph:
-            depth_map, parent_map = self._compute_npm_dependency_depths(
-                manifest_direct_names, lock_dep_graph,
-            )
+    # -------------------------
+    # Packages of the project
+    # -------------------------
 
-        # Assign dependency depth metadata to all components
-        for (_name, _version), component in registry.items():
-            name = _name
-            is_direct = name in manifest_direct_names
-            # Determine source type
-            source_files = [s.get("source", "") for s in component.metadata.get("sources", [])]
-            has_manifest = any(
-                "package.json" in str(s) and "lock" not in str(s)
-                for s in source_files
-            )
-            has_lockfile = any(
-                "lock" in str(s).lower() or "yarn.lock" in str(s)
-                for s in source_files
-            )
-            if has_manifest and has_lockfile:
-                dep_source = "both"
-            elif has_lockfile:
-                dep_source = "lockfile"
-            else:
-                dep_source = "manifest"
+    def _read_settings(self, root: Path) -> dict[Path, dict[str, Any]]:
+        """Folder -> the settings that pnpm and Yarn have there in a file of their own."""
+        found: dict[Path, dict[str, Any]] = {}
+        for path in self.find(root, "pnpm-workspace.yaml", ".yarnrc.yml"):
+            documents = self.read_yaml(path)
+            if documents and isinstance(documents[0], dict):
+                found[path.parent] = {**found.get(path.parent, {}), **documents[0]}
+        return found
 
+    def _project_package(self, root: Path, folder: Path, data: dict[str, Any], add: Any) -> Component:
+        path = (folder / "package.json").relative_to(root)
+        version = data.get("version")
+        licenses = npm_licenses(data)
+        source: dict[str, Any] = {"source": path.as_posix(), **({"license": licenses[0]} if licenses else {})}
+        component: Component = add("project", data["name"], version if isinstance(version, str) and version else "*", source, str(folder))
+        component.path = path
+        component.metadata[PROJECT_KEY] = True
+        component.metadata[DECLARED_KEY] = all_of(licenses)
+        return component
+
+    def _own_package(
+        self, root: Path, folder: Path, name: str, spec: str, own: dict[Path, Component], from_registry: set[str], workspaces: list[_Workspace]
+    ) -> Component | None:
+        """The package of the project that a dependency points at, or None."""
+        if len(spec) > _LONGEST:
+            return None
+        kind, _, rest = spec.partition(":")
+        if kind == "workspace" and not rest.startswith((".", "/")):
+            # "workspace:other@*" gives another package a new name.
+            name = rest.rpartition("@")[0] or name
+            return next((item for item in own.values() if item.name == name), None)
+        if _LOCAL.match(spec):
+            path = Path(os.path.normpath(folder / (rest if kind in {"workspace", "link", "file", "portal"} else spec).removeprefix("//")))
+            return own.get(path) if path == root or root in path.parents else None
+        # A lockfile says that this name comes from a registry, so the package of the project is another one.
+        if not _is_registry_spec(spec) or name in from_registry:
+            return None
+        # Without a workspace, npm takes the package from the registry, also when the project has one with the same name.
+        places = [place for place, item in own.items() if item.name == name and fits(spec, item.version)]
+        return next((own[place] for place in places if any(workspace.links(folder, place) for workspace in workspaces)), None)
+
+    # -------------------------
+    # Lockfiles
+    # -------------------------
+
+    def _read_lock(self, path: Path) -> _Lock | None:
+        lock = _Lock(path)
+        if path.suffix == ".json":
+            data = self.read_json(path)
+            if data is None:
+                return None
+            entries = self.read_table(path, data, "packages")
+            # Version 2 has both tables. The old one counts when the new one holds no installed package.
+            old = {} if any("node_modules/" in place for place in entries) else self.read_table(path, data, "dependencies")
+            broken = [key for key, entry in [*entries.items(), *old.items()] if not isinstance(entry, dict)]
+            if broken:
+                self.report_problem(path, f'the entry "{broken[0][:100]}" is not a package')
+            too_long = [place for place in entries if len(place) > _LONGEST_PLACE]
+            if too_long:
+                self.report_problem(path, f"it has a folder with a very long name: {too_long[0][:100]}")
+            _read_npm_packages(lock, {place: entry for place, entry in entries.items() if len(place) <= _LONGEST_PLACE})
+            _read_npm_v1(lock, old)
+            needed = lock.direct - _optional_peers(entries.get("") or entries.get("."))
+            if needed and not lock.packages:
+                self.report_problem(path, f'it has no entry for "{min(needed)[:100]}"')
+            return lock
+        text = self.read_text(path)
+        if text is None or not re.search(r"^[^#\s]", text, re.MULTILINE):
+            return None
+        if path.name == "yarn.lock" and not re.search(r"^__metadata:", text, re.MULTILINE):
+            for key in _read_yarn_v1(lock, text):
+                self.report_problem(path, f"this package has no version: {key[:100]}")
+            if not lock.packages:
+                self.report_problem(path, "no package was found in it")
+            return lock
+        # pnpm writes a second document for the package manager itself.
+        documents = self.read_yaml(path)
+        if documents is None:
+            return None
+        if not documents or not all(isinstance(data, dict) for data in documents):
+            self.report_problem(path, "it is not a lockfile")
+            return None
+        for data in documents:
+            (_read_yarn_modern if path.name == "yarn.lock" else _read_pnpm)(lock, data)
+        return lock
+
+    # -------------------------
+    # Dependency depth
+    # -------------------------
+
+    def _add_depths(self, components: Iterable[Component], direct: set[str], locks: list[_Lock]) -> None:
+        children: dict[str, list[str]] = {}
+        for lock in locks:
+            children.update(lock.children)
+        depths, parents = dependency_depths(direct, children) if children else ({}, {})
+        for component in components:
+            sources = [str(item.get("source", "")) for item in component.metadata["sources"]]
+            in_manifest = any(source.endswith("package.json") for source in sources)
+            in_lock = any(source.endswith(_LOCKFILES) for source in sources)
+            is_direct = component.name in direct
             component.metadata["is_direct"] = is_direct
-            component.metadata["dependency_depth"] = depth_map.get(name, 0 if is_direct else 1)
-            component.metadata["parent_packages"] = parent_map.get(name, [])
-            component.metadata["dependency_source"] = dep_source
+            component.metadata["dependency_depth"] = depths.get(component.name, 0 if is_direct else 1)
+            component.metadata["parent_packages"] = parents.get(component.name, [])
+            component.metadata["dependency_source"] = "both" if in_manifest and in_lock else "lockfile" if in_lock else "manifest"
+            licenses = {item["license"] for item in component.metadata["sources"] if isinstance(item.get("license"), str)}
+            if licenses:
+                component.metadata["licenses"] = sorted(licenses)
 
-        for component in registry.values():
-            if isinstance(component.metadata.get("licenses"), set):
-                component.metadata["licenses"] = sorted(component.metadata["licenses"])
-        return list(registry.values())
 
-    # -------------------------
-    # Dependency depth helpers
-    # -------------------------
+# ---------------------------------------------------------------------------
+# package-lock.json
+# ---------------------------------------------------------------------------
 
-    def _build_npm_dependency_graph(self, lock_path: Path) -> tuple[set[str], dict[str, list[str]]]:
-        """Build a dependency graph from package-lock.json v3 (packages format).
 
-        Returns (root_direct_deps, dependency_graph).
-        """
-        root_deps: set[str] = set()
-        dep_graph: dict[str, list[str]] = {}
-        try:
-            data = json.loads(lock_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return root_deps, dep_graph
+def _wanted(data: dict[str, Any], sections: Sequence[str] = _SECTIONS) -> Iterator[tuple[str, str]]:
+    for section in sections:
+        entries = data.get(section)
+        for name, spec in entries.items() if isinstance(entries, dict) else ():
+            if isinstance(spec, str):
+                yield name, spec.strip()
 
-        packages = data.get("packages")
-        if not isinstance(packages, dict):
-            return root_deps, dep_graph
 
-        # The root entry "" lists its dependencies
-        root_entry = packages.get("", {})
-        if isinstance(root_entry, dict):
-            for section in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
-                deps = root_entry.get(section, {})
-                if isinstance(deps, dict):
-                    root_deps.update(deps.keys())
+def _optional_peers(data: Any) -> set[str]:
+    """The packages that npm does not install on its own, so a lockfile does not need an entry for them."""
+    peers = data.get("peerDependenciesMeta") if isinstance(data, dict) else None
+    found = {name for name, entry in peers.items() if isinstance(entry, dict) and entry.get("optional") is True} if isinstance(peers, dict) else set()
+    return found - {name for name, _ in _wanted(data, [section for section in _SECTIONS if section != "peerDependencies"])} if found else found
 
-        # Build graph from each package entry
-        for package_path, package_data in packages.items():
-            if package_path in ("", ".") or not isinstance(package_data, dict):
-                continue
-            # Extract package name
-            name = package_data.get("name")
-            if not isinstance(name, str):
-                parts = package_path.split("node_modules/")
-                if len(parts) > 1:
-                    name = parts[-1]
-            if not isinstance(name, str):
-                continue
-            # Collect this package's dependencies
-            children: list[str] = []
-            for dep_section in ("dependencies", "optionalDependencies", "peerDependencies"):
-                dep_data = package_data.get(dep_section, {})
-                if isinstance(dep_data, dict):
-                    children.extend(dep_data.keys())
-            if children:
-                dep_graph[name] = children
 
-        return root_deps, dep_graph
+def _read_npm_packages(lock: _Lock, entries: dict[str, Any]) -> None:
+    """Versions 2 and 3: every folder with its own entry."""
+    top = lock.path.parent
+    packages: dict[str, _Locked] = {}
+    for place, entry in entries.items():
+        if place in ("", ".") or not isinstance(entry, dict):
+            continue
+        folder = None
+        name = entry.get("name")
+        if not isinstance(name, str):
+            name = place.rpartition("node_modules/")[2]
+        if entry.get("link"):
+            folder = Path(os.path.normpath(top / str(entry.get("resolved", ""))))
+        elif "node_modules/" not in place:
+            folder = Path(os.path.normpath(top / place))
+        version = entry.get("version")
+        metadata = {key: entry[key] for key in ("license", "resolved", "integrity") if isinstance(entry.get(key), str)}
+        is_registry = folder is None and _is_from_registry(name, entry.get("resolved"))
+        packages[place] = _Locked(
+            name,
+            version if isinstance(version, str) and is_registry else None,
+            {"path": place, **metadata},
+            is_registry=is_registry,
+            folder=folder,
+        )
+        children = [child for child, _ in _wanted(entry, ("dependencies", "optionalDependencies", "peerDependencies"))]
+        if children and "node_modules/" in place:
+            lock.children[name] = children
+    lock.packages = list(packages.values())
+    # Folders that have a folder "node_modules" with a package.
+    above = {place.rpartition("node_modules/")[0] for place in packages if "node_modules/" in place}
 
-    def _compute_npm_dependency_depths(
-        self,
-        direct_names: set[str],
-        dep_graph: dict[str, list[str]],
-    ) -> tuple[dict[str, int], dict[str, list[str]]]:
-        """BFS from direct dependencies to compute depth and parent_packages."""
-        from collections import deque
+    for place, entry in entries.items():
+        if "node_modules/" in place or not isinstance(entry, dict):
+            continue
+        place = "" if place == "." else place
+        folder = top / place if place else top
+        # Node looks in the folder itself first, then in each folder above it.
+        steps = [f"{step}/" for step in place.split("/")] if place else []
+        starts = [start for count in range(len(steps), -1, -1) if (start := "".join(steps[:count])) in above]
+        for name, spec in _wanted(entry):
+            if not place:
+                lock.direct.add(name)
+            found = next((package for start in starts if (package := packages.get(f"{start}node_modules/{name}"))), None)
+            if found:
+                lock.note_range(folder, name, spec, found)
 
-        depth_map: dict[str, int] = {}
-        parent_map: dict[str, list[str]] = {}
 
-        queue: deque[str] = deque()
-        for name in direct_names:
-            depth_map[name] = 0
-            parent_map[name] = []
-            queue.append(name)
+def _read_npm_v1(lock: _Lock, entries: dict[str, Any], is_top: bool = True) -> None:
+    """Version 1 has no ranges. ``find`` checks that the version of an entry is the one that package.json asks for."""
+    for name, entry in entries.items():
+        if not isinstance(entry, dict):
+            continue
+        version = str(entry.get("version") or "")
+        key = name
+        if version.startswith("npm:"):
+            # "vite" can be another name for "npm:rolldown-vite@7.0.0".
+            name, version = _split_key(version.removeprefix("npm:"))
+        is_registry = bool(_EXACT.fullmatch(version)) and _is_from_registry(name, entry.get("resolved"))
+        metadata = {key: entry[key] for key in ("license", "resolved", "integrity") if isinstance(entry.get(key), str)}
+        package = _Locked(name, version if is_registry else None, metadata, is_registry=is_registry)
+        lock.packages.append(package)
+        requires = entry.get("requires")
+        if isinstance(requires, dict):
+            lock.children[name] = list(requires)
+        if is_top:
+            lock.top[key] = package
+        if isinstance(entry.get("dependencies"), dict):
+            _read_npm_v1(lock, entry["dependencies"], is_top=False)
 
-        while queue:
-            current = queue.popleft()
-            current_depth = depth_map[current]
-            for child in dep_graph.get(current, []):
-                if child not in depth_map:
-                    depth_map[child] = current_depth + 1
-                    parent_map[child] = [current]
-                    queue.append(child)
-                else:
-                    if current not in parent_map.get(child, []):
-                        parent_map.setdefault(child, []).append(current)
 
-        return depth_map, parent_map
+# ---------------------------------------------------------------------------
+# yarn.lock
+# ---------------------------------------------------------------------------
 
-    # -------------------------
-    # Manifest parsers
-    # -------------------------
 
-    def _parse_package_json(self, data: MutableMapping[str, object], source: str) -> Iterable[DependencySpec]:
-        results: list[DependencySpec] = []
-        for section in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
-            deps = data.get(section, {})
-            if isinstance(deps, dict):
-                for name, spec in deps.items():
-                    metadata: dict[str, object] = {"section": section, "source": source}
-                    if isinstance(spec, str):
-                        entry_metadata = dict(metadata)
-                        entry_metadata["specifier"] = spec
-                        results.append((name, spec if spec.startswith("file:") else None, entry_metadata))
-                    elif isinstance(spec, dict):
-                        version = spec.get("version")
-                        entry_metadata = dict(metadata)
-                        for key, value in spec.items():
-                            if key != "version":
-                                entry_metadata[key] = value
-                        results.append((name, version if isinstance(version, str) else None, entry_metadata))
+def _split_key(key: str) -> tuple[str, str]:
+    """ "@scope/name@^1.0" is the name "@scope/name" and the range "^1.0"."""
+    name, _, spec = key[1:].partition("@")
+    return key[:1] + name, spec
 
-        base_name = data.get("name")
-        raw_version = data.get("version")
-        base_version: str | None = raw_version if isinstance(raw_version, str) else None
-        license_value = data.get("license")
-        base_metadata: dict[str, object] = {"source": source}
-        if isinstance(license_value, str):
-            base_metadata["license"] = license_value
-        elif isinstance(license_value, dict):
-            license_type = license_value.get("type")
-            if isinstance(license_type, str):
-                base_metadata["license"] = license_type
-        elif isinstance(license_value, list):
-            license_entries = [entry.get("type") for entry in license_value if isinstance(entry, dict)]
-            license_entries = [entry for entry in license_entries if isinstance(entry, str)]
-            if license_entries:
-                base_metadata["licenses"] = license_entries
-        if isinstance(base_name, str):
-            results.append((base_name, base_version, base_metadata))
-        return results
 
-    def _parse_package_lock_file(self, path: Path, project_root: Path) -> Iterable[DependencySpec]:
-        if not path.exists():
-            return []
-        data = json.loads(path.read_text(encoding="utf-8"))
-        results: list[DependencySpec] = []
-        packages = data.get("packages")
-        if isinstance(packages, dict):
-            for package_path, package_data in packages.items():
-                if package_path in ("", ".") or not isinstance(package_data, dict):
-                    continue
-                name = package_data.get("name")
-                version = package_data.get("version")
-                if not isinstance(name, str):
-                    # Some package-lock entries omit name but include key like node_modules/pkg
-                    parts = package_path.split("node_modules/")
-                    if len(parts) > 1:
-                        name = parts[-1]
-                if not isinstance(name, str) or not isinstance(version, str):
-                    continue
-                metadata: dict[str, object] = {"source": "package-lock.json", "path": package_path}
-                if isinstance(package_data.get("license"), str):
-                    metadata["license"] = package_data["license"]
-                results.append((name, version, metadata))
+def _read_yarn_v1(lock: _Lock, text: str) -> list[str]:
+    """Fills ``lock``. Returns the entries without a version."""
+    broken = []
+    for block in re.split(r"\n(?=[^\s#])", f"\n{text}"):
+        head, _, body = block.strip("\n").partition("\n")
+        keys = [item.strip().strip('"') for item in head.rstrip(": \t\r").split(",")]
+        fields = dict(re.findall(r'^  "?(version|resolved|integrity)"? "?([^"\r\n]+)"?', body, re.MULTILINE))
+        if not head or head.startswith("#"):
+            continue
+        name, spec = _split_key(keys[0])
+        if spec.startswith("npm:"):
+            name = _split_key(spec[4:])[0]
+        if "version" not in fields:
+            broken.append(head)
+            continue
+        specs = [_split_key(key)[1] for key in keys]
+        is_registry = all(spec.startswith("npm:") or _is_registry_spec(spec) for spec in specs) and _is_from_registry(name, fields.get("resolved"))
+        metadata = {key: value for key, value in fields.items() if key != "version"}
+        package = _Locked(name, fields["version"] if is_registry else None, metadata, is_registry=is_registry)
+        lock.packages.append(package)
+        needs = re.search(r"^  (?:dependencies|optionalDependencies):\s*\n((?:    .*\n?)+)", f"{body}\n", re.MULTILINE)
+        if needs:
+            lock.children[name] = [line.strip().strip('"').split('" ')[0].split(" ")[0].strip('"') for line in needs[1].splitlines()]
+        for key in keys:
+            lock.note_range(None, *_split_key(key), package)
+    return broken
+
+
+def _read_yarn_modern(lock: _Lock, data: dict[str, Any]) -> None:
+    for keys, entry in data.items():
+        if keys == "__metadata" or not isinstance(entry, dict):
+            continue
+        first = str(keys).split(",")[0].strip()
+        name, source = _split_key(str(entry.get("resolution") or first))
+        folder = None
+        if source.startswith("patch:"):
+            # A patched copy of a registry package: "patch:fsevents@npm%3A2.3.3#optional!builtin<...>".
+            name, source = _split_key(unquote(source.removeprefix("patch:")).split("#")[0])
+        if source.startswith("workspace:"):
+            folder = Path(os.path.normpath(lock.path.parent / source.removeprefix("workspace:")))
+        # A package from another registry has its address here: "npm:1.0.0::__archiveUrl=https%3A%2F%2F...".
+        source, _, address = source.partition("::")
+        address = unquote(address.partition("__archiveUrl=")[2])
+        is_registry = (source.startswith("npm:") or _EXACT.fullmatch(source) is not None) and _is_from_registry(name, address)
+        version = entry.get("version")
+        package = _Locked(
+            name,
+            version if is_registry and isinstance(version, str) else None,
+            {"specifier": str(keys)},
+            is_registry=is_registry,
+            folder=folder,
+        )
+        lock.packages.append(package)
+        if isinstance(entry.get("dependencies"), dict) and folder is None:
+            lock.children[name] = list(entry["dependencies"])
+        for key in str(keys).split(","):
+            wanted, spec = _split_key(key.strip())
+            lock.note_range(None, wanted, spec, package)
+
+
+# ---------------------------------------------------------------------------
+# pnpm-lock.yaml
+# ---------------------------------------------------------------------------
+
+# "/name/1.0.0", "/name@1.0.0(peer)", "name@1.0.0", each also with a scope. Old files can start with the registry.
+_PNPM_KEY = re.compile(r"(?:registry\.npmjs\.org)?/?((?:@[^/@]+/)?[^/@]+)[@/](\d+\.\d+\.\d+[^_()/]*)(?:[_(/].*)?")
+
+
+def _pnpm_package(key: str, entry: Any) -> _Locked:
+    entry = entry if isinstance(entry, dict) else {}
+    metadata = {"path": key, **({"license": entry["license"]} if isinstance(entry.get("license"), str) else {})}
+    match = _PNPM_KEY.fullmatch(key)
+    if match:
+        resolution = entry.get("resolution")
+        is_registry = _is_from_registry(match[1], resolution.get("tarball") if isinstance(resolution, dict) else None)
+        return _Locked(match[1], match[2] if is_registry else None, metadata, is_registry=is_registry)
+    # "foo@file:libs/foo", "foo@https://..." or "github.com/me/foo/abc123".
+    name, _ = _split_key(key) if "@" in key[1:] else (key, "")
+    return _Locked(str(entry.get("name") or name), None, metadata, is_registry=False)
+
+
+def _read_pnpm(lock: _Lock, data: dict[str, Any]) -> None:
+    top = lock.path.parent
+    entries = data.get("packages")
+    entries = entries if isinstance(entries, dict) else {}
+    snapshots = data.get("snapshots")
+    # A file that is not complete can have a package in only one of the two lists.
+    extra = [key for key in snapshots if key not in entries and key.split("(")[0] not in entries] if isinstance(snapshots, dict) else []
+    packages = {str(key): _pnpm_package(str(key), entry) for key, entry in [*entries.items(), *((key, None) for key in extra)]}
+    for key, item in packages.items():
+        _, _, place = key.partition("@file:")
+        if place:
+            # A folder on disk. It can be a package of the project.
+            item.folder = Path(os.path.normpath(top / re.sub(r"\(.*", "", place)))
+    lock.packages += packages.values()
+    by_version = {(match[1], match[2]): item for key, item in packages.items() if (match := _PNPM_KEY.fullmatch(key))}
+
+    for group in (snapshots, entries):
+        for key, entry in group.items() if isinstance(group, dict) else ():
+            if isinstance(entry, dict):
+                children = [name for section in ("dependencies", "optionalDependencies") for name in entry.get(section) or {}]
+                if children:
+                    lock.children.setdefault(_pnpm_package(str(key), entry).name, children)
+
+    # Version 13 calls them projects.
+    importers = data.get("importers") or data.get("projects")
+    for place, entry in importers.items() if isinstance(importers, dict) else ((".", data),):
+        if not isinstance(entry, dict):
+            continue
+        folder = Path(os.path.normpath(top / str(place)))
+        specifiers = entry.get("specifiers")
+        specifiers = specifiers if isinstance(specifiers, dict) else {}
+        for section in _SECTIONS:
+            wanted = entry.get(section)
+            for name, value in wanted.items() if isinstance(wanted, dict) else ():
+                lock.direct.add(name)
+                spec = value.get("specifier") if isinstance(value, dict) else specifiers.get(name)
+                version = str(value.get("version") if isinstance(value, dict) else value)
+                # An alias has the real name in its version: "rolldown-vite@7.0.0".
+                target = by_version.get((name, re.split(r"[_(]", version)[0])) or packages.get(version) or packages.get(version.split("(")[0])
+                if target is None and _EXACT.fullmatch(version):
+                    target = _pnpm_package(f"{name}@{version}", None)
+                    lock.packages.append(target)
+                if target is None and version.startswith("link:"):
+                    # The project package, or a folder outside the project.
+                    path = Path(os.path.normpath(folder / version.removeprefix("link:")))
+                    target = _Locked(name, None, {"path": version}, is_registry=False, folder=path)
+                    lock.packages.append(target)
+                if spec is not None and target is not None:
+                    lock.note_range(folder, name, str(spec), target)
+
+
+# ---------------------------------------------------------------------------
+# Versions
+# ---------------------------------------------------------------------------
+
+
+def _is_registry_spec(spec: str) -> bool:
+    """True only for a range or a tag. npm reads everything else as an address, a path or another name."""
+    return not spec or (len(spec) <= _LONGEST and _RANGE.fullmatch(spec) is not None and not spec.lower().endswith(_ARCHIVE))
+
+
+def _is_from_registry(name: str, url: object) -> bool:
+    """True when the address is the one that a registry, or a copy of it, has for this package.
+
+    A lockfile without an address means the registry. "/-/" alone does not prove
+    it, because GitLab has it in the address of every archive.
+    """
+    if name.startswith(_JSR):
+        return False
+    if not isinstance(url, str) or not url:
+        return True
+    parts = urlsplit(url)
+    base = re.escape(name.rpartition("/")[2])
+    return parts.scheme in {"http", "https"} and bool(
+        re.search(rf"/{re.escape(name)}/-/(?:@[^/]+/)?{base}-\d[^/]*\.tgz$", unquote(parts.path), re.IGNORECASE)
+    )
+
+
+def _catalogs(manifests: dict[Path, dict[str, Any]], settings: dict[Path, dict[str, Any]]) -> dict[Path, dict[str, Any]]:
+    """Folder -> what "catalog:" means there. pnpm and Yarn have it in their settings, and Bun in package.json."""
+    found: dict[Path, dict[str, Any]] = {}
+    for folder, data in manifests.items():
+        places = (data, data.get("workspaces"))
+        found[folder] = {key: table for place in places if isinstance(place, dict) for key in ("catalog", "catalogs") if (table := place.get(key))}
+    return {folder: {**found.get(folder, {}), **settings.get(folder, {})} for folder in {**found, **settings}}
+
+
+def _overrides(data: dict[str, Any], settings: dict[str, Any]) -> Iterator[tuple[str, str]]:
+    """The packages that npm, Yarn and pnpm take in place of others, and their ranges."""
+    pnpm = data.get("pnpm")
+    places = [data.get("overrides"), data.get("resolutions"), pnpm.get("overrides") if isinstance(pnpm, dict) else None, settings.get("overrides")]
+    tables = [("", place) for place in places if isinstance(place, dict)]
+    while tables:
+        above, table = tables.pop()
+        for key, spec in table.items():
+            match = _OVERRIDE.fullmatch(key[:_LONGEST])
+            name = above if key == "." else match[1] if match else key
+            if isinstance(spec, dict):
+                tables.append((name, spec))
+            # "$foo" is the range of a direct dependency, and "-" removes a package.
+            elif isinstance(spec, str) and not spec.startswith("$") and spec != "-":
+                yield name, spec
+
+
+def _config_dependencies(data: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
+    """The packages that pnpm installs for its own settings. Their version can have a checksum after "+"."""
+    pnpm = data.get("pnpm")
+    places = [pnpm.get("configDependencies") if isinstance(pnpm, dict) else None, settings.get("configDependencies")]
+    found = {name: value for place in places if isinstance(place, dict) for name, value in place.items()}
+    return {name: value.partition("+")[0] if isinstance(value, str) else value for name, value in found.items()}
+
+
+def _from_catalog(catalogs: dict[Path, dict[str, Any]], folder: Path, name: str, spec: str) -> str:
+    """The range behind "catalog:" or "catalog:name". The same text when LCC does not find it."""
+    key = spec.removeprefix("catalog:")
+    for place in (folder, *folder.parents):
+        settings = catalogs.get(place, {})
+        named = settings.get("catalogs")
+        table = named.get(key or "default") if isinstance(named, dict) else None
+        table = table or (settings.get("catalog") if key in {"", "default"} else None)
+        if isinstance(table, dict) and isinstance(table.get(name), str):
+            return " ".join(table[name].split())
+    return spec
+
+
+def fits(spec: str, version: str) -> bool:
+    """True when ``version`` is inside the range ``spec``. False when LCC cannot tell."""
+    if spec in _ANY:
+        return True
+    if len(spec) > _LONGEST:
+        return False
+    number = re.fullmatch(r"(\d{1,15})\.(\d{1,15})\.(\d{1,15})(-[\w.-]+)?(?:\+[\w.-]+)?", version)
+    exact = _EXACT.fullmatch(spec)
+    if exact:
+        return exact[1] == version.partition("+")[0]
+    if not number or number[4]:
+        # A pre-release is only inside a range that names it.
+        return False
+    value = (int(number[1]), int(number[2]), int(number[3]))
+    return any(_fits_all(part, value) for part in spec.split("||"))
+
+
+def _fits_all(text: str, value: tuple[int, int, int]) -> bool:
+    words = text.split()
+    parts: list[str] = []
+    for index, word in enumerate(words):
+        if word == "-" and 0 < index < len(words) - 1:
+            # "1.0 - 2.0" is ">=1.0 <=2.0".
+            parts[-1] = f">={parts[-1]}"
+            parts.append("<=")
+        elif parts and not parts[-1].strip("~^<>="):
+            # ">= 1.0"
+            parts[-1] += word
         else:
-            # Legacy package-lock structure
-            deps = data.get("dependencies", {})
-            results.extend(self._collect_lock_dependencies(deps, prefix="package-lock.json"))
-        return results
+            parts.append(word)
+    return bool(parts) and all(_fits_one(part, value) for part in parts)
 
-    def _collect_lock_dependencies(self, deps: MutableMapping[str, object], prefix: str) -> Iterable[DependencySpec]:
-        results: list[DependencySpec] = []
-        for name, data in deps.items():
-            if not isinstance(data, dict):
-                continue
-            version = data.get("version")
-            metadata: dict[str, object] = {"source": prefix}
-            if isinstance(data.get("resolved"), str):
-                metadata["resolved"] = data["resolved"]
-            if isinstance(data.get("integrity"), str):
-                metadata["integrity"] = data["integrity"]
-            if isinstance(data.get("license"), str):
-                metadata["license"] = data["license"]
-            results.append((name, version if isinstance(version, str) else None, metadata))
-            if isinstance(data.get("dependencies"), dict):
-                results.extend(self._collect_lock_dependencies(data["dependencies"], prefix))
-        return results
 
-    def _parse_yarn_lock_file(self, path: Path, project_root: Path) -> Iterable[DependencySpec]:
-        if not path.exists():
-            return []
-        content = path.read_text(encoding="utf-8")
-        if content.lstrip().startswith("__metadata:"):
-            return self._parse_modern_yarn_lock(content)
-        return self._parse_legacy_yarn_lock(content)
+def _fits_one(part: str, value: tuple[int, int, int]) -> bool:
+    match = re.fullmatch(r"([~^]|[<>]?=?)v?(\d{1,15}|[xX*])(?:\.(\d{1,15}|[xX*]))?(?:\.(\d{1,15}|[xX*]))?", part)
+    if not match:
+        return False
+    given = [int(item) for item in match.groups()[1:] if item and item.isdigit()]
+    if not given:
+        return match[1] in ("", "^", "~", "=", ">=", "<=")
+    low = (*given, 0, 0)[:3]
+    # The first version after "1" is 2.0.0, and after "1.2" it is 1.3.0.
+    after = _next(low, len(given) - 1)
+    if match[1] == "^":
+        first = next((index for index, number in enumerate(given) if number), len(given) - 1)
+        return low <= value < _next(low, first)
+    if match[1] == "~":
+        return low <= value < _next(low, min(1, len(given) - 1))
+    return {"": low <= value < after, "=": low <= value < after, ">=": value >= low, "<": value < low}.get(
+        match[1], value >= after if match[1] == ">" else value < after
+    )
 
-    def _parse_legacy_yarn_lock(self, content: str) -> Iterable[DependencySpec]:
-        results: list[DependencySpec] = []
-        current_names: list[str] = []
-        metadata: dict[str, object] = {}
-        version: str | None = None
-        for line in content.splitlines():
-            if not line.strip():
-                if current_names:
-                    for entry in current_names:
-                        clean_name = entry.split("@", 1)[0].strip('"')
-                        results.append((clean_name, version, metadata.copy()))
-                current_names = []
-                metadata = {}
-                version = None
-                continue
-            if not line.startswith(" "):
-                current_names = [name.strip() for name in line.rstrip(":").split(",")]
-                metadata = {"source": "yarn.lock"}
-            else:
-                key, _, value = line.strip().partition(" ")
-                value = value.strip('"')
-                if key == "version":
-                    version = value
-                elif key == "resolved":
-                    metadata["resolved"] = value
-                elif key == "integrity":
-                    metadata["integrity"] = value
-        if current_names:
-            for entry in current_names:
-                clean_name = entry.split("@", 1)[0].strip('"')
-                entry_metadata = dict(metadata)
-                entry_metadata["source"] = "yarn.lock"
-                results.append((clean_name, version, entry_metadata))
-        return results
 
-    def _parse_pnpm_lock_file(self, path: Path, project_root: Path) -> Iterable[DependencySpec]:
-        if not path.exists():
-            return []
-        return self._parse_pnpm_lock_text(path.read_text(encoding="utf-8"))
-
-    def _parse_node_modules(self, project_root: Path) -> Iterable[DependencySpec]:
-        """
-        Parse installed packages from node_modules directory.
-
-        NOTE: This scans installed packages in node_modules/.
-        For source code scans (GitHub repos), these are typically unwanted as they
-        represent installed dependencies, not declarations.
-
-        This method now skips node_modules scanning by default to avoid scanning
-        installed libraries in source repos.
-        """
-        results: list[DependencySpec] = []
-
-        # Skip scanning node_modules for source code scans
-        # Uncomment the lines below if you need to scan installed packages
-        # (e.g., for Docker images or deployed code)
-
-        # node_modules = project_root / "node_modules"
-        # if not node_modules.exists():
-        #     return []
-        # for package_json in node_modules.glob("**/package.json"):
-        #     try:
-        #         data = json.loads(package_json.read_text(encoding="utf-8"))
-        #     except json.JSONDecodeError:
-        #         continue
-        #     name = data.get("name")
-        #     version = data.get("version")
-        #     if not isinstance(name, str) or not isinstance(version, str):
-        #         continue
-        #     metadata: Dict[str, object] = {"source": f"node_modules/{package_json.relative_to(node_modules)}"}
-        #     if isinstance(data.get("license"), str):
-        #         metadata["license"] = data["license"]
-        #     if isinstance(data.get("licenses"), list):
-        #         metadata["licenses"] = data["licenses"]
-        #     if isinstance(data.get("bundledDependencies"), list):
-        #         metadata["bundledDependencies"] = data["bundledDependencies"]
-        #     results.append((name, version, metadata))
-
-        return results
-
-    # -------------------------
-    # Helpers
-    # -------------------------
-
-    def _workspace_paths(self, project_root: Path, package_json: MutableMapping[str, object]) -> list[Path]:
-        workspaces = package_json.get("workspaces")
-        patterns: list[str] = []
-        if isinstance(workspaces, list):
-            patterns = [str(item) for item in workspaces if isinstance(item, str)]
-        elif isinstance(workspaces, dict):
-            packages = workspaces.get("packages")
-            if isinstance(packages, list):
-                patterns = [str(item) for item in packages if isinstance(item, str)]
-        paths: list[Path] = []
-        for pattern in patterns:
-            paths.extend(project_root.glob(pattern))
-        return [path for path in paths if path.is_dir()]
-
-    def _parse_modern_yarn_lock(self, content: str) -> Iterable[DependencySpec]:
-        results: list[DependencySpec] = []
-        in_packages = False
-        current_key: str | None = None
-        current_meta: dict[str, object] = {}
-        for line in content.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            indent = len(line) - len(stripped)
-            if stripped == "packages:":
-                in_packages = True
-                if current_key and "version" in current_meta:
-                    name = self._extract_name(current_key)
-                    results.append((name, str(current_meta["version"]), current_meta))
-                current_key = None
-                current_meta = {}
-                continue
-            if not in_packages:
-                continue
-            if indent == 2 and stripped.endswith(":"):
-                if current_key and "version" in current_meta:
-                    name = self._extract_name(current_key)
-                    results.append((name, str(current_meta["version"]), current_meta))
-                current_key = stripped[:-1].strip().strip('"')
-                current_meta = {"source": "yarn.lock", "specifier": current_key}
-            elif current_key and indent >= 4 and ":" in stripped:
-                key, _, value = stripped.partition(":")
-                key = key.strip()
-                value = value.strip().strip('"')
-                if key == "version":
-                    current_meta["version"] = value
-                else:
-                    current_meta[key] = value
-        if current_key and "version" in current_meta:
-            name = self._extract_name(current_key)
-            results.append((name, str(current_meta["version"]), current_meta))
-        return results
-
-    def _parse_pnpm_lock_text(self, content: str) -> Iterable[DependencySpec]:
-        results: list[DependencySpec] = []
-        in_packages = False
-        current_key: str | None = None
-        current_meta: dict[str, object] = {}
-        for line in content.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            indent = len(line) - len(stripped)
-            if stripped == "packages:":
-                in_packages = True
-                current_key = None
-                current_meta = {}
-                continue
-            if not in_packages:
-                continue
-            if indent == 2 and stripped.endswith(":"):
-                if current_key and "version" in current_meta:
-                    name, version = self._split_pnpm_key(current_key, current_meta.get("version"))
-                    results.append((name, version, current_meta))
-                current_key = stripped[:-1]
-                current_meta = {"source": "pnpm-lock.yaml", "path": current_key}
-            elif current_key and indent >= 4 and ":" in stripped:
-                key, _, value = stripped.partition(":")
-                key = key.strip()
-                value = value.strip()
-                if value.startswith("{") and value.endswith("}"):
-                    current_meta[key] = self._parse_inline_mapping(value)
-                else:
-                    current_meta[key] = value.strip('"')
-        if current_key and "version" in current_meta:
-            name, version = self._split_pnpm_key(current_key, current_meta.get("version"))
-            results.append((name, version, current_meta))
-        else:
-            # Some pnpm entries encode version in key without explicit field
-            if current_key and "version" not in current_meta:
-                name, version = self._split_pnpm_key(current_key, None)
-                results.append((name, version, current_meta))
-        return results
-
-    def _extract_name(self, package_key: str) -> str:
-        name, _, _ = package_key.rpartition("@")
-        return name or package_key
-
-    def _split_pnpm_key(self, key: str, fallback_version: object | None) -> tuple[str, str | None]:
-        segments = key.split("/")
-        if len(segments) < 2:
-            return key, str(fallback_version) if isinstance(fallback_version, str) else None
-        if segments[0] == "":
-            name_segments = segments[1:-1] or segments[1:2]
-            name = "/".join(name_segments)
-            version = segments[-1]
-        else:
-            name = segments[0]
-            version = segments[-1]
-        if isinstance(fallback_version, str):
-            version = fallback_version
-        return name, version
-
-    def _parse_inline_mapping(self, value: str) -> dict[str, str]:
-        inner = value.strip("{} ")
-        result: dict[str, str] = {}
-        for part in inner.split(","):
-            if not part.strip():
-                continue
-            key, _, val = part.partition(":")
-            result[key.strip()] = val.strip()
-        return result
+def _next(version: tuple[int, ...], index: int) -> tuple[int, ...]:
+    return (*version[:index], version[index] + 1, *([0] * (2 - index)))

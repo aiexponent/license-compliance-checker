@@ -21,14 +21,25 @@ with a clearly declared restrictive license (Llama, Gemma, OpenRAIL, ...)
 resolved to UNKNOWN and could be overridden by an incidental permissive file
 license. This resolver attributes the declared license at high confidence and
 marks restrictive AI licenses so they are never reported as a silent pass.
+A hint is a word found in the file, not a declaration, so it never resolves a license.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
+from functools import lru_cache
 
 from lcc.ai.licenses import get_ai_license_info
 from lcc.models import Component, LicenseEvidence
+from lcc.policy.expression import (
+    Compound,
+    Expression,
+    ExpressionError,
+    License,
+    is_unresolved,
+    parse_expression,
+)
+from lcc.policy.names import NOT_EXCEPTIONS
 from lcc.resolution.base import Resolver
 
 # Model-card license strings (and GGUF hints) map to AI_LICENSES registry keys.
@@ -75,7 +86,52 @@ _SPDX_LICENSES = {
     "cc-by-sa-4.0": "CC-BY-SA-4.0",
 }
 
+# Aliases in the SPDX data that are not on the license list.
+_NO_IDS = frozenset({"bsd-2", "gpl", "verbatim-man-pages"})
+
+_HINT_CONFIDENCE = 0.4
 _UNRESOLVABLE = {"", "other", "unknown", "unlicensed", "none"}
+
+
+def card_expression(text: str) -> str:
+    """The license of a card as an SPDX expression. Only a name that is not an SPDX ID gets ``LicenseRef-``."""
+    try:
+        return str(_with_references(parse_expression(text)))
+    except ExpressionError:
+        return _reference(text.strip())
+
+
+def _with_references(expression: Expression) -> Expression:
+    if isinstance(expression, Compound):
+        return Compound(expression.operator, tuple(_with_references(term) for term in expression.terms))
+    return License(_reference(expression.name), expression.exception)
+
+
+def _reference(name: str) -> str:
+    """The SPDX spelling of ``name``, or ``LicenseRef-`` and the name."""
+    key = name.lower()
+    if key in _spdx_ids():
+        return _spdx_ids()[key]
+    if is_unresolved(name) or key.startswith(("licenseref-", "documentref-")):
+        return name
+    info = get_ai_license_info(_AI_LICENSE_ALIASES.get(key, key))
+    return f"LicenseRef-{info.id if info else name}"
+
+
+@lru_cache(maxsize=1)
+def _spdx_ids() -> dict[str, str]:
+    """Every ID on the SPDX license list, in lower case, with its usual spelling."""
+    from license_expression import get_spdx_licensing
+
+    names = [
+        name
+        for key, symbol in get_spdx_licensing().known_symbols.items()
+        if not symbol.is_exception or key.lower() in NOT_EXCEPTIONS
+        # The aliases hold the old IDs, such as GPL-3.0.
+        for name in (key, *symbol.aliases)
+    ]
+    ids = {name.lower(): name for name in names if " " not in name}
+    return {key: name for key, name in ids.items() if key not in _NO_IDS and not key.startswith("licenseref-")}
 
 
 def _is_restrictive(info) -> bool:
@@ -96,7 +152,8 @@ class AIModelLicenseResolver(Resolver):
 
     def resolve(self, component: Component) -> Iterable[LicenseEvidence]:
         metadata = component.metadata if isinstance(component.metadata, dict) else {}
-        raw = metadata.get("license_from_card") or metadata.get("detected_license_hint")
+        declared = metadata.get("license_from_card")
+        raw = declared or metadata.get("detected_license_hint")
         if not raw or not isinstance(raw, str):
             return
 
@@ -104,28 +161,28 @@ class AIModelLicenseResolver(Resolver):
         if key in _UNRESOLVABLE:
             return
 
+        limit = 1.0 if declared else _HINT_CONFIDENCE
         spdx = _SPDX_LICENSES.get(key)
         if spdx:
             yield LicenseEvidence(
                 source="ai-model-card",
                 license_expression=spdx,
-                confidence=0.95,
+                confidence=min(0.95, limit),
                 raw_data={"raw_license": raw},
             )
             return
 
         info = get_ai_license_info(_AI_LICENSE_ALIASES.get(key, key))
         if info is None:
-            # Unrecognised license string: attribute it verbatim so it is not
-            # lost, and mark it restrictive because an unrecognised AI license
-            # must not be assumed permissive.
+            # Any other license: keep its name so it is not lost, and mark it
+            # restrictive because it must not be assumed permissive.
             metadata["ai_license_restricted"] = True
             metadata["ai_license_name"] = raw.strip()
             component.metadata = metadata
             yield LicenseEvidence(
                 source="ai-model-card",
-                license_expression=f"LicenseRef-{raw.strip()}",
-                confidence=0.9,
+                license_expression=card_expression(raw),
+                confidence=min(0.9, limit),
                 raw_data={"raw_license": raw, "restricted": True},
             )
             return
@@ -140,7 +197,7 @@ class AIModelLicenseResolver(Resolver):
         yield LicenseEvidence(
             source="ai-model-card",
             license_expression=info.spdx_id or f"LicenseRef-{info.id}",
-            confidence=0.95,
+            confidence=min(0.95, limit),
             url=info.url,
             raw_data={"raw_license": raw, "restricted": restricted},
         )

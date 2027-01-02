@@ -20,12 +20,13 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-import requests
-
 from lcc.cache import Cache
 from lcc.config import LCCConfig
 from lcc.models import Component, ComponentType, LicenseEvidence
+from lcc.policy.expression import is_unresolved
+from lcc.resolution.assets import in_registry
 from lcc.resolution.base import Resolver
+from lcc.resolution.registries import get_json
 
 
 class ClearlyDefinedResolver(Resolver):
@@ -41,7 +42,7 @@ class ClearlyDefinedResolver(Resolver):
         self.config = config
 
     def resolve(self, component: Component) -> Iterable[LicenseEvidence]:
-        if getattr(self.config, "offline", False):
+        if getattr(self.config, "offline", False) or not in_registry(component):
             return []
         coordinate = self._build_coordinate(component)
         if not coordinate:
@@ -51,14 +52,9 @@ class ClearlyDefinedResolver(Resolver):
         data = self.cache.get(cache_key)
         if data is None:
             data = self._fetch_definition(coordinate)
-            if data is not None:
-                self.cache.set(cache_key, data)
+            self.cache.set(cache_key, data)
 
         if not data:
-            return []
-
-        license_expression = self._extract_license_expression(data)
-        if not license_expression:
             return []
 
         confidence = self._extract_confidence(data)
@@ -66,28 +62,17 @@ class ClearlyDefinedResolver(Resolver):
         return [
             LicenseEvidence(
                 source="clearlydefined",
-                license_expression=license_expression,
+                license_expression=expression,
                 confidence=confidence,
                 raw_data=data,
                 url=url,
             )
+            for expression in self._license_expressions(data)
         ]
 
-    def _fetch_definition(self, coordinate: str) -> dict | None:
-        url = f"{self.BASE_URL}/{coordinate}"
+    def _fetch_definition(self, coordinate: str) -> dict:
         timeout = float(self.config.timeouts.get("clearlydefined", self.config.timeouts.get("default", 10.0)))
-        try:
-            response = requests.get(url, timeout=timeout)
-        except requests.RequestException:
-            return None
-        if response.status_code == 404:
-            return {}
-        if response.status_code >= 400:
-            return {}
-        try:
-            return response.json()
-        except ValueError:
-            return {}
+        return get_json(f"{self.BASE_URL}/{coordinate}", timeout)
 
     def _build_coordinate(self, component: Component) -> str | None:
         if component.version in (None, "", "*"):
@@ -124,16 +109,17 @@ class ClearlyDefinedResolver(Resolver):
             return component.namespace
         return "-"
 
-    def _extract_license_expression(self, data: dict) -> str | None:
-        licensed = data.get("licensed", {})
+    def _license_expressions(self, data: dict) -> list[str]:
+        """The declared license, or else every license that was found in the files."""
+        licensed = data.get("licensed") or {}
         declared = licensed.get("declared")
-        if isinstance(declared, str) and declared:
-            return declared
-        discovered = licensed.get("discovered", {})
-        expressions = discovered.get("expressions")
-        if isinstance(expressions, list) and expressions:
-            return expressions[0]
-        return None
+        declared = declared if isinstance(declared, str) and declared else None
+        if declared and not is_unresolved(declared):
+            return [declared]
+        groups = [licensed, *(licensed.get("facets") or {}).values()]
+        found = [(group.get("discovered") or {}).get("expressions") for group in groups if isinstance(group, dict)]
+        expressions = [item for items in found if isinstance(items, list) for item in items if isinstance(item, str) and item]
+        return list(dict.fromkeys(expressions)) or ([declared] if declared else [])
 
     def _extract_confidence(self, data: dict) -> float:
         scores = data.get("scores", {})

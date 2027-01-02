@@ -9,6 +9,10 @@ from lcc.models import Component, ComponentType
 from lcc.resolution.filesystem import FileSystemResolver
 
 
+def _text(name: str) -> str:
+    return (Path(__file__).parent / "texts" / f"{name}.txt").read_text(encoding="utf-8")
+
+
 class FileSystemResolverTests(unittest.TestCase):
     def test_detects_spdx_license(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -16,7 +20,7 @@ class FileSystemResolverTests(unittest.TestCase):
             license_path = root / "LICENSE"
             license_path.write_text("SPDX-License-Identifier: Apache-2.0\n", encoding="utf-8")
             resolver = FileSystemResolver(LCCConfig())
-            component = Component(type=ComponentType.GENERIC, name="root", version="1.0.0", path=root / "dummy")
+            component = Component(type=ComponentType.GENERIC, name="LICENSE", version="1.0.0", path=Path("LICENSE"))
             component.metadata["project_root"] = str(root)
 
             evidence = list(resolver.resolve(component))
@@ -50,7 +54,8 @@ class LicenseDetectionTests(unittest.TestCase):
                 path=root / "LICENSE",
             )
             evidence = list(resolver.resolve(component))
-            self.assertEqual(len(evidence), 1)
+            # The GNU texts also give one evidence for "only" and one for "or later".
+            self.assertEqual(len(evidence), 3 if " OR " in evidence[0].license_expression else 1)
             return evidence[0].license_expression
 
     # --- the two reported bugs ---
@@ -58,13 +63,14 @@ class LicenseDetectionTests(unittest.TestCase):
     def test_lgpl_is_not_misread_as_gpl(self) -> None:
         # "gpl" must not match inside "lgpl"; the full name must win.
         self.assertEqual(
-            self._detect("GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3\n"), "LGPL"
+            self._detect("GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3\n"), "LGPL-3.0-only OR LGPL-3.0-or-later"
         )
+        self.assertEqual(self._detect(_text("LGPL-3.0-only")), "LGPL-3.0-only OR LGPL-3.0-or-later")
 
-    def test_primary_license_wins_over_a_mentioned_one(self) -> None:
-        # A file that is MIT but references Apache for bundled deps stays MIT.
-        text = "MIT License\n\nPermission is hereby granted. Bundled deps use the Apache License 2.0."
-        self.assertEqual(self._detect(text), "MIT")
+    def test_text_that_mentions_another_license_is_not_cut_short(self) -> None:
+        # The bundled code has another license. "MIT" alone would hide that.
+        text = f"{_text('MIT')}\n\nBundled deps use the Apache License 2.0."
+        self.assertEqual(self._detect(text), "UNKNOWN")
 
     # --- word-boundary safety ---
 
@@ -83,15 +89,15 @@ class LicenseDetectionTests(unittest.TestCase):
 
     def test_common_licenses(self) -> None:
         cases = {
-            "MIT License\n\nPermission is hereby granted": "MIT",
+            _text("MIT"): "MIT",
             "Apache License\nVersion 2.0, January 2004": "Apache-2.0",
-            "GNU GENERAL PUBLIC LICENSE\nVersion 3": "GPL",
-            "GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3": "AGPL",
+            "GNU GENERAL PUBLIC LICENSE\nVersion 3": "GPL-3.0-only OR GPL-3.0-or-later",
+            "GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3": "AGPL-3.0-only OR AGPL-3.0-or-later",
             "BSD 3-Clause License\nCopyright": "BSD-3-Clause",
             "BSD 2-Clause License\nCopyright": "BSD-2-Clause",
             "Mozilla Public License Version 2.0": "MPL-2.0",
             "Eclipse Public License - v 2.0": "EPL-2.0",
-            "ISC License\n\nPermission to use": "ISC",
+            _text("ISC"): "ISC",
         }
         for text, expected in cases.items():
             with self.subTest(expected=expected):
@@ -99,9 +105,9 @@ class LicenseDetectionTests(unittest.TestCase):
 
     # --- priority + fallback ---
 
-    def test_spdx_identifier_beats_body_text(self) -> None:
+    def test_spdx_identifier_does_not_hide_the_text(self) -> None:
         text = "SPDX-License-Identifier: BSD-2-Clause\n\nGNU GENERAL PUBLIC LICENSE"
-        self.assertEqual(self._detect(text), "BSD-2-Clause")
+        self.assertEqual(self._detect(text), "BSD-2-Clause AND GPL")
 
     def test_no_license_text_is_unknown(self) -> None:
         self.assertIsNone_or_unknown(self._detect("Copyright 2025 Someone. All rights reserved.\n"))
