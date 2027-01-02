@@ -82,6 +82,8 @@ _FILLER = re.compile(r"[\s,/&()\[\]*_`\"'\1]|\b(?:the|an?|terms|of|under|version
 _LINK_TARGET = re.compile(r"\]\([^)]{0,1000}\)|\]\[[^\]]{0,1000}\]|<?https?://[^\s)>]+>?")
 # "[LICENSE-MIT](LICENSE-MIT)" points to a file and adds nothing to the sentence.
 _FILE_LINK = re.compile(r"\[`?LICEN[CS]E[-.\w]{0,40}`?\]\([^()\n]{0,300}\)", re.IGNORECASE)
+# "(see LICENSE)" and "(or later)" say nothing about the scope of a license. "(server)" does.
+_NOTE = re.compile(r"\((?:\s|,|\b(?:or|later|see|the|file|licen[cs]es?(?:\.\w+)?|copying)\b)*\)", re.IGNORECASE)
 
 
 def licenses_in_readme(text: str) -> list[str]:
@@ -195,7 +197,7 @@ def _is_choice(text: str, names: list[str]) -> bool:
     for start, end, _ in reversed(found):
         text = f"{text[:start]}\0{text[end:]}"
     text = _VERSION_CHOICE.sub(" ", text)
-    text = re.sub(r"\([^()\0]*\)", " ", text)
+    text = _NOTE.sub(" ", text)
     # A list with one license per line belongs to the sentence before it, and so does a last "at your option".
     text = re.sub(r"\n\s*(?:[*+-]|\d+[.)])\s+(?=[\[(*_`\"']*\0)", "\1", text)
     text = re.sub(r"\n\n(?=at your option\b)", " ", text, flags=re.IGNORECASE)
@@ -217,7 +219,10 @@ def _is_choice(text: str, names: list[str]) -> bool:
 
 
 def _links_all_names(sentence: str) -> bool:
-    first, *gaps, _ = sentence.split("\0")
+    first, *gaps, last = sentence.split("\0")
+    # "MIT (client) and SSPL-1.0 (server)" gives each license its own part of the project.
+    if not gaps or re.match(r"[\s\])*_`]*\(", last):
+        return False
     if "\1" in "".join(gaps) and "\1" not in first:
         return False
     links = [_FILLER.sub(" ", gap).lower().split() for gap in gaps]

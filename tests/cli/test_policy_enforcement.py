@@ -1154,6 +1154,9 @@ def readme_scan(project: Project, text: str, policy: str = "permissive") -> tupl
         "SSPL-1.0 AND (MIT OR Apache-2.0)",
         "(MIT OR Apache-2.0) AND SSPL-1.0",
         "MIT, SSPL-1.0",
+        "Dual licensed: MIT (client) and SSPL-1.0 (server).",
+        "Dual licensed under MIT and SSPL-1.0 (server).",
+        "Either MIT (client) or SSPL-1.0 (server).",
         "You have the option to use the MIT client. The server is SSPL-1.0.",
     ],
 )
@@ -1191,6 +1194,8 @@ def test_version_choice_of_the_gpl_is_not_a_license_choice(project):
         "Licensed under the MIT license or the GPL-3.0.",
         "MIT, Apache-2.0, or GPL-3.0",
         "MIT OR GPL-3.0-only",
+        "Dual licensed under MIT and GPL-3.0 (see LICENSE).",
+        "MIT or GPL-3.0 (or later)",
         "[MIT](LICENSE-MIT) or [GPL-3.0](LICENSE-GPL)",
         "Licensed under either of\n\n * Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or "
         "http://www.apache.org/licenses/LICENSE-2.0)\n * GPL-3.0 ([LICENSE-GPL](LICENSE-GPL))\n\nat your option.",
@@ -1200,6 +1205,11 @@ def test_real_choice_in_a_readme_is_a_choice(project, text):
     """MIT and Apache-2.0 are allowed and the GPL is denied, so only a choice passes."""
     project.write("p.yml", rules("allow: [MIT, Apache-2.0]\ndeny: [GPL-3.0]"))
     assert readme_scan(project, f"# X\n\n## License\n\n{text}\n", "p.yml") == (0, "pass")
+
+
+@pytest.mark.parametrize("text", ["GPL-3.0\n\nGPL", "[GPL-3.0](LICENSE-GPL)", "GPL-3.0, see [GPL](COPYING)"])
+def test_license_named_again_without_its_version_is_read(project, text):
+    assert readme_scan(project, f"# X\n\n## License\n\n{text}\n") == (2, "violation")
 
 
 def test_choice_of_two_allowed_licenses_passes_if_one_is_allowed(project):
