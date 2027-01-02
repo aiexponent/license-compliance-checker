@@ -1,10 +1,10 @@
 ---
 name: ai-ml-strict
 description: Strict policy for commercial AI/ML products avoiding use restrictions and copyleft
-version: "1.0.0"
+version: "1.1.0"
 contexts:
   production:
-    allowed:
+    allow:
       # Traditional permissive only
       - MIT
       - Apache-2.0
@@ -29,34 +29,24 @@ contexts:
       # Need careful legal review for production use
       - cc-by-3.0  # Older CC version
 
-    denied:
+    deny:
       # All RAIL licenses (use restrictions)
-      - openrail
-      - openrail-m
-      - openrail++
-      - bigscience-bloom-rail-1.0
-      - bigscience-openrail-m
-      - creativeml-openrail-m
+      - "*rail*"
 
       # Meta Llama (user threshold + restrictions)
-      - llama-2
-      - llama-3
-      - llama-3.1
+      - llama-*
 
       # Google Gemma (restrictions)
       - deepmind-gemma
 
-      # All non-commercial
-      - cc-by-nc-4.0
-      - cc-by-nc-sa-4.0
-      - cc-by-nc-nd-4.0
+      # All Creative Commons non-commercial
+      - cc-by-nc-*
 
-      # All no-derivatives
-      - cc-by-nd-4.0
+      # All Creative Commons no-derivatives
+      - cc-by-nd-*
 
-      # All ShareAlike (copyleft)
-      - cc-by-sa-4.0
-      - cc-by-sa-3.0
+      # ShareAlike (copyleft)
+      - cc-by-sa-*
       - odbl-1.0
       - cdla-sharing-1.0
 
@@ -70,16 +60,16 @@ contexts:
       - imagenet
       - kaggle-competition
 
-      # All copyleft
-      - GPL-2.0
-      - GPL-3.0
-      - AGPL-3.0
-      - LGPL-2.1
-      - LGPL-3.0
-      - MPL-2.0
+      # Copyleft. Other copyleft licenses, such as EPL-2.0, are not allowed
+      # above either, so they need review.
+      - GPL-*
+      - AGPL-*
+      - LGPL-*
+      - MPL-*
+      - SSPL-*
 
   development:
-    allowed:
+    allow:
       # Same as production
       - MIT
       - Apache-2.0
@@ -98,20 +88,20 @@ contexts:
       # Can use for dev/testing only
       - openrail
       - openrail-m
-      - llama-2
-      - llama-3
+      - llama-*
       - deepmind-gemma
       - cc-by-sa-4.0
 
-    denied:
-      # Still deny non-commercial and proprietary
-      - cc-by-nc-4.0
-      - cc-by-nc-sa-4.0
+    deny:
+      # Still deny Creative Commons non-commercial, common proprietary and
+      # research-only terms, and strong copyleft
+      - cc-by-nc-*
       - openai-gpt
       - anthropic-claude
       - imagenet
       - GPL-3.0
-      - AGPL-3.0
+      - GPL-3.0-or-later
+      - AGPL-*
 
 disclaimer: |
   This is a strict commercial policy suitable for:

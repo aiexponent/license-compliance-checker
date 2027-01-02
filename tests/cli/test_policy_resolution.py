@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A stale ambient active policy must not abort a scan (finding M5)."""
+"""A policy that cannot be loaded must stop the scan, not be skipped.
+
+Until 2.0.3 a missing active policy only logged a warning, so a scan that
+checked nothing exited 0 like a scan that passed.
+"""
 
 from __future__ import annotations
 
@@ -33,11 +37,10 @@ class _Manager(PolicyManager):
         raise PolicyError(f"Policy '{name}' not found")
 
 
-def test_missing_ambient_policy_degrades_gracefully():
+def test_missing_active_policy_stops_the_scan():
     manager = _Manager(active="does-not-exist")
-    data, name = _resolve_policy_definition(manager, supplied=None)
-    assert data is None
-    assert name is None
+    with pytest.raises(PolicyError, match="active policy 'does-not-exist'"):
+        _resolve_policy_definition(manager, supplied=None)
 
 
 def test_explicit_missing_policy_still_raises():

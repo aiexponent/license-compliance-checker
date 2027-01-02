@@ -1,11 +1,11 @@
 ---
 name: ai-ml-research
 description: Permissive policy for academic and non-commercial AI/ML research
-version: "1.0.0"
+version: "1.1.0"
 contexts:
   research:
-    allowed:
-      # All traditional open source
+    allow:
+      # Common open source licenses
       - MIT
       - Apache-2.0
       - BSD-2-Clause
@@ -17,7 +17,8 @@ contexts:
       - LGPL-2.1
       - LGPL-3.0
 
-      # All AI model licenses (research use is typically allowed)
+      # Common AI model licenses (research use is typically allowed).
+      # A license that is not listed needs review.
       - openrail
       - openrail-m
       - openrail++
@@ -32,7 +33,7 @@ contexts:
       - mit-ai
       - mistral-ai
 
-      # All permissive and non-commercial dataset licenses
+      # Common permissive and non-commercial dataset licenses
       - cc0-1.0
       - cc-by-4.0
       - cc-by-3.0
@@ -67,13 +68,13 @@ contexts:
       # Competition-only
       - kaggle-competition
 
-    denied:
+    deny:
       # None - research is typically unrestricted
       # Only deny if incompatible with research ethics
       []
 
   publication:
-    allowed:
+    allow:
       # For models/code included in publications
       - MIT
       - Apache-2.0
@@ -106,15 +107,15 @@ contexts:
       - cc-by-nc-4.0
       - cc-by-nc-sa-4.0
 
-    denied:
+    deny:
       # Cannot redistribute in publication
       - openai-gpt  # API-only
       - anthropic-claude  # API-only
       - kaggle-competition  # Cannot redistribute
 
   teaching:
-    allowed:
-      # All non-commercial uses
+    allow:
+      # Common licenses that allow teaching
       - MIT
       - Apache-2.0
       - BSD-2-Clause
@@ -135,7 +136,7 @@ contexts:
       - openai-gpt
       - anthropic-claude
 
-    denied:
+    deny:
       # Competition datasets not suitable for teaching
       - kaggle-competition
 

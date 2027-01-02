@@ -50,8 +50,12 @@ from lcc.policy import (
     PolicyDecision,
     PolicyError,
     PolicyManager,
+    contexts_without_rules,
     evaluate_policy,
+    is_policy_path,
     policy_has_compatibility,
+    reject_empty,
+    resolve_context,
     run_compatibility_check,
 )
 from lcc.policy.decision_recorder import DecisionRecorder
@@ -318,7 +322,12 @@ def main(argv: Iterable[str] | None = None) -> int:
         parser.print_help()
         return 1
 
-    return args.func(args)
+    try:
+        return args.func(args)
+    except PolicyError as exc:
+        # For example an empty LCC_POLICY_DIR, which stops every command that reads policies.
+        Console().print(f"[red]{exc}[/red]")
+        return 1
 
 
 def handle_unimplemented(args: argparse.Namespace) -> int:  # pragma: no cover - simple stub
@@ -583,7 +592,8 @@ def handle_policy_validate(args: argparse.Namespace) -> int:
     console = Console()
     manager, _ = _policy_manager(args)
     try:
-        data = manager.read_policy_file(Path(args.file))
+        path = Path(args.file) if is_policy_path(args.file) else manager.find_policy(args.file)
+        data = manager.read_policy_file(path)
     except PolicyError as exc:
         console.print(f"[red]{exc}[/red]")
         return 1
@@ -591,6 +601,13 @@ def handle_policy_validate(args: argparse.Namespace) -> int:
     if errors:
         for error in errors:
             console.print(f"[red]{error}[/red]")
+        return 1
+    for name in contexts_without_rules(data):
+        console.print(f"[yellow]Context '{name}' has no rules. A scan that uses it stops with an error.[/yellow]")
+    try:
+        resolve_context(data, None)
+    except PolicyError as exc:
+        console.print(f"[red]{exc}[/red]")
         return 1
     console.print("[green]Policy is valid.[/green]")
     return 0
@@ -628,7 +645,11 @@ def handle_policy_create(args: argparse.Namespace) -> int:
         for error in errors:
             console.print(f"[red]{error}[/red]")
         return 1
-    path = manager.save_policy(args.name, data)
+    try:
+        path = manager.save_policy(args.name, data)
+    except PolicyError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 1
     console.print(f"[green]Policy created at {path}[/green]")
     return 0
 
@@ -655,7 +676,11 @@ def handle_policy_delete(args: argparse.Namespace) -> int:
     if not args.yes:
         console.print("[yellow]Re-run with --yes to confirm deletion.[/yellow]")
         return 1
-    manager.delete_policy(args.name)
+    try:
+        manager.delete_policy(args.name)
+    except PolicyError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 1
     console.print(f"[green]Policy '{args.name}' deleted.[/green]")
     return 0
 
@@ -697,7 +722,11 @@ def handle_policy_test(args: argparse.Namespace) -> int:
         console.print(f"[red]Report file not found: {report_path}[/red]")
         return 1
     report_data = json.loads(report_path.read_text(encoding="utf-8"))
-    context = getattr(args, "context", None)
+    try:
+        context = resolve_context(policy.data, getattr(args, "context", None))
+    except PolicyError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 1
     decisions: list[dict[str, object]] = []
     violations: list[dict[str, object]] = []
     warnings: list[dict[str, object]] = []
@@ -728,7 +757,7 @@ def handle_policy_test(args: argparse.Namespace) -> int:
 
     payload = {
         "policy": policy.name,
-        "context": context or policy.data.get("default_context"),
+        "context": context,
         "decisions": decisions,
         "violations": violations,
         "warnings": warnings,
@@ -817,7 +846,7 @@ def handle_interactive(args: argparse.Namespace) -> int:
 
     report = _deserialize_report(report_data)
 
-    if args.policy or args.context:
+    if args.policy is not None or args.context is not None:
         config_path = Path(args.config) if getattr(args, "config", None) else None
         config = load_config(config_path)
         if getattr(args, "context", None):
@@ -1363,6 +1392,14 @@ def apply_policy_to_report(
     supplied_policy: str | None = None,
     context: str | None = None,
 ) -> tuple[int, dict[str, Any] | None]:
+    reject_empty(supplied_policy, "The policy name (--policy)")
+    reject_empty(context, "The policy context (--context)")
+    if supplied_policy is None:
+        reject_empty(config.active_policy, "The setting 'active_policy' in the config file")
+    if context is None:
+        reject_empty(
+            config.policy_context, "The policy context (LCC_POLICY_CONTEXT, or 'policy_context' in the config file)"
+        )
     manager = PolicyManager(config)
     policy_payload, policy_name = _resolve_policy_definition(manager, supplied_policy)
     opa_client = None
@@ -1376,6 +1413,9 @@ def apply_policy_to_report(
 
     if not policy_payload and not opa_client:
         return 0, None
+    if policy_payload:
+        # Check before the loop, so that a wrong context fails on an empty project too.
+        effective_context = resolve_context(policy_payload, effective_context)
 
     recorder = DecisionRecorder(config)
     policy_context: dict[str, Any] = {
@@ -1453,7 +1493,13 @@ def apply_policy_to_report(
         }
         policy_context["decisions"].append(summary_entry)
 
-        license_name = decision.chosen_license or finding.resolved_license or "UNKNOWN"
+        denied = next((item.license for item in decision.alternatives if item.disposition == "deny"), None)
+        license_name = (
+            (denied if decision.status == "violation" else None)
+            or decision.chosen_license
+            or finding.resolved_license
+            or "UNKNOWN"
+        )
         if decision.status == "violation":
             policy_context["violations"].append({"component": finding.component.name, "license": license_name})
         elif decision.status == "warning":
@@ -1468,28 +1514,23 @@ def _resolve_policy_definition(
     manager: PolicyManager, supplied: str | None
 ) -> tuple[dict[str, Any] | None, str | None]:
     if supplied:
-        path = Path(supplied)
-        if path.exists():
-            data = manager.read_policy_file(path)
-            return data, path.stem
+        if is_policy_path(supplied):
+            path = Path(supplied)
+            return manager.load_policy_file(path), path.stem
         policy = manager.load_policy(supplied)
         return policy.data, policy.name
     active = manager.active_policy()
     if active:
-        # The active policy is ambient configuration, not an explicit request for
-        # this run. If it is missing or invalid, warn and continue without policy
-        # evaluation rather than aborting the scan. An explicit --policy (handled
-        # above) still fails loudly.
+        # A scan that silently skips the policy looks exactly like a scan that
+        # passed it, so a missing active policy stops the scan.
         try:
             policy = manager.load_policy(active)
         except PolicyError as exc:
-            logging.getLogger(__name__).warning(
-                "Configured active policy %r could not be loaded (%s); "
-                "continuing without policy evaluation.",
-                active,
-                exc,
-            )
-            return None, None
+            raise PolicyError(
+                f"The active policy '{active}' could not be loaded: {exc}\n"
+                "Choose another with 'lcc policy apply NAME', pass --policy, or remove 'active_policy' "
+                "from your LCC config file to scan without a policy."
+            ) from exc
         return policy.data, policy.name
     return None, None
 
@@ -1619,6 +1660,8 @@ def handle_queue_submit(args: argparse.Namespace) -> int:
         )
         return 1
 
+    reject_empty(args.policy, "The policy name (--policy)")
+    reject_empty(args.context, "The policy context (--context)")
     console = Console()
     config_path = Path(args.config) if getattr(args, "config", None) else None
     config = load_config(config_path)

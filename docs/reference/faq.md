@@ -154,7 +154,7 @@ policy_context: production
 lcc scan .
 
 # With policy
-lcc scan . --policy permissive --context production
+lcc scan . --policy permissive --context saas
 
 # With output
 lcc scan . --output report.json --format json

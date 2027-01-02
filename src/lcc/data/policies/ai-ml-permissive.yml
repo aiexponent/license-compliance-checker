@@ -1,10 +1,10 @@
 ---
 name: ai-ml-permissive
 description: Permissive policy for AI/ML projects allowing most open models and datasets
-version: "1.0.0"
+version: "1.1.0"
 contexts:
   research:
-    allowed:
+    allow:
       # Traditional permissive licenses
       - MIT
       - Apache-2.0
@@ -37,9 +37,7 @@ contexts:
       - creativeml-openrail-m
 
       # Meta Llama (review for user threshold)
-      - llama-2
-      - llama-3
-      - llama-3.1
+      - llama-*
 
       # Google Gemma
       - deepmind-gemma
@@ -50,12 +48,10 @@ contexts:
       - odbl-1.0
       - cdla-sharing-1.0
 
-    denied:
-      # Non-commercial licenses
-      - cc-by-nc-4.0
-      - cc-by-nc-sa-4.0
-      - cc-by-nc-nd-4.0
-      - cc-by-nd-4.0
+    deny:
+      # Creative Commons non-commercial and no-derivatives
+      - cc-by-nc-*
+      - cc-by-nd-*
 
       # Proprietary API-only
       - openai-gpt
@@ -67,12 +63,13 @@ contexts:
       - imagenet
       - kaggle-competition
 
-      # Strong copyleft
+      # Strong copyleft. GPL-2.0 is not listed, so it needs review.
       - GPL-3.0
-      - AGPL-3.0
+      - GPL-3.0-or-later
+      - AGPL-*
 
   commercial:
-    allowed:
+    allow:
       # Traditional permissive
       - MIT
       - Apache-2.0
@@ -103,9 +100,7 @@ contexts:
       - creativeml-openrail-m
 
       # Meta Llama - check user threshold
-      - llama-2
-      - llama-3
-      - llama-3.1
+      - llama-*
 
       # Google Gemma
       - deepmind-gemma
@@ -115,12 +110,10 @@ contexts:
       - odbl-1.0
       - cdla-sharing-1.0
 
-    denied:
-      # Non-commercial
-      - cc-by-nc-4.0
-      - cc-by-nc-sa-4.0
-      - cc-by-nc-nd-4.0
-      - cc-by-nd-4.0
+    deny:
+      # Creative Commons non-commercial and no-derivatives
+      - cc-by-nc-*
+      - cc-by-nd-*
 
       # Proprietary
       - openai-gpt
@@ -130,9 +123,10 @@ contexts:
       - imagenet
       - kaggle-competition
 
-      # Copyleft
+      # Copyleft. Versions that are not listed need review.
       - GPL-3.0
-      - AGPL-3.0
+      - GPL-3.0-or-later
+      - AGPL-*
       - LGPL-3.0
 
 disclaimer: |
