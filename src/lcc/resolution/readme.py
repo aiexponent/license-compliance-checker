@@ -42,6 +42,8 @@ _LICENSE_TITLE = re.compile(
 )
 # An underline, or the target of a link: ".. _MIT License: https://..." and "[1]: https://...".
 _NO_STATEMENT = re.compile(r"\s*(\S)\1{2,}\s*|\s*(?:\.\.\s+_|\[)[^\]:]+\]?:\s*\S+\s*")
+# The number of a heading: "## 7. License", "## 7.1 License", "7. License".
+_NUMBER = re.compile(r"^\s*(?:(?:#{1,6}|={1,6}|<h[1-6][^>]*>)[\s*_]*|[*_]+\s*)?\d+(?:\.\d+)*[.)]?(?=\s)", re.IGNORECASE)
 _LICENSE_LINE = re.compile(r"^[\s>*_-]*licen[cs]e[*_ ]*:[*_ ]*(\S.*)$", re.IGNORECASE)
 _FILE_POINTER = re.compile(
     r"\b(?:UN)?LICEN[CS]ES?\b(?![ ]+[A-Z])|\b(?:COPYING|NOTICE)\b|\blicen[cs]e[\w-]*\.(?:md|txt|rst)\b|(?i:\blicen[cs]e\s+file\b)"
@@ -56,6 +58,7 @@ _NO_NAME_WORDS = frozenset(
 )
 _TERMS = re.compile(
     r"non-?\s?commercial"
+    r"|\bcommons?[\s-]+clause\b"
     r"|\bnot?\s+(?:for\s+)?commercial\s+(?:use|purposes?)"
     r"|\b(?:research|academic|educational|evaluation|personal)(?:\s+(?:use|purposes?))?\s+only\b"
     r"|\bonly\s+for\s+(?:research|academic|educational|evaluation|personal)\b"
@@ -69,7 +72,16 @@ _COMMERCIAL_TOO = re.compile(
     r"|\bnon-?\s?commercial(?:ly)?\s*(?:,|/|&|and|or|as\s+well\s+as)\s*(?:for\s+)?commercial(?:ly)?",
     re.IGNORECASE,
 )
-_CHOICE = re.compile(r"\b(?:or|either|dual|choice|option)\b", re.IGNORECASE)
+_CHOICE = re.compile(r"\b(?:either|dual(?:ly)?|at\s+your\s+option)\b", re.IGNORECASE)
+# "Either version 3 or (at your option) any later version" is a choice of the version.
+_VERSION_CHOICE = re.compile(
+    r"\beither\s+version\b[^\0]{0,200}?\blater\s+version|\(?\bat\s+your\s+option\)?,?\s+any\s+later\b", re.IGNORECASE
+)
+# What can stand between the names of one choice, next to "or" and "and".
+_FILLER = re.compile(r"[\s,/&()\[\]*_`\"'\1]|\b(?:the|an?|terms|of|under|version|licen[cs]es?)\b", re.IGNORECASE)
+_LINK_TARGET = re.compile(r"\]\([^)]{0,1000}\)|\]\[[^\]]{0,1000}\]|<?https?://[^\s)>]+>?")
+# "[LICENSE-MIT](LICENSE-MIT)" points to a file and adds nothing to the sentence.
+_FILE_LINK = re.compile(r"\[`?LICEN[CS]E[-.\w]{0,40}`?\]\([^()\n]{0,300}\)", re.IGNORECASE)
 
 
 def licenses_in_readme(text: str) -> list[str]:
@@ -133,7 +145,7 @@ def _license_sections(text: str) -> list[str]:
 
 def _heading(line: str, next_line: str) -> tuple[int, str]:
     """The level and the title of a Markdown, reStructuredText or HTML heading. Level 0 is not a heading."""
-    title = " ".join(re.sub(r"<[^>]+>|[^\w&/ ]|_", " ", re.sub(r"\]\([^)]*\)|^\s*\d+[.)]", " ", line)).split())
+    title = " ".join(re.sub(r"<[^>]+>|[^\w&/ ]|_", " ", re.sub(r"\]\([^)]*\)", " ", _NUMBER.sub("", line))).split())
     html = re.match(r"\s*<h([1-6])\b", line, re.IGNORECASE)
     marks = re.match(r"\s{0,3}(#{1,6}|={1,6})\s*\S", line)
     if html:
@@ -158,15 +170,57 @@ def _read_section(section: str) -> tuple[str | None, bool]:
     for start, end, _ in reversed(found):
         rest = f"{rest[:start]} {rest[end:]}"
     # Without the targets of links, "[the License](https://...)" is only its text.
-    words = re.sub(r"\]\([^)]*\)|\]\[[^\]]*\]|https?://\S+", " ", rest)
+    words = _LINK_TARGET.sub(" ", rest)
     has_other_name = any(
         set(re.findall(r"[a-z]+", match[1].lower())) - _NO_NAME_WORDS for match in _LICENSE_NAME.finditer(words)
     )
     # "BSD License" does not say which one. The license file does.
-    names = list(dict.fromkeys({"apache": "Apache-2.0"}.get(name, name) for _, _, name in found if name not in {"bsd", "cc"}))
+    names = _full_names(found)
     if not found and not has_other_name:
         return None, _FILE_POINTER.search(section) is not None or not re.search(r"[^\W_]", section)
     if len(names) < 2:
         return (names[0] if names else None), not has_other_name
-    between = text[: found[-1][0]]
-    return (" OR " if _CHOICE.search(between) else " AND ").join(names), not has_other_name
+    return (" OR " if _is_choice(text, names) else " AND ").join(names), not has_other_name
+
+
+def _full_names(found: list[tuple[int, int, str]]) -> list[str]:
+    return list(dict.fromkeys({"apache": "Apache-2.0"}.get(name, name) for _, _, name in found if name not in {"bsd", "cc"}))
+
+
+def _is_choice(text: str, names: list[str]) -> bool:
+    """True when one sentence offers all ``names`` as a choice. In doubt it is False, so every license is checked."""
+    text = _LINK_TARGET.sub(" ", _FILE_LINK.sub(" ", text)).replace("\0", " ").replace("\1", " ")
+    text = re.sub(r"\n{2,}", "\n\n", "\n".join(line.strip() for line in text.splitlines()))
+    found = licenses_in(text)
+    for start, end, _ in reversed(found):
+        text = f"{text[:start]}\0{text[end:]}"
+    text = _VERSION_CHOICE.sub(" ", text)
+    text = re.sub(r"\([^()\0]*\)", " ", text)
+    # A list with one license per line belongs to the sentence before it, and so does a last "at your option".
+    text = re.sub(r"\n\s*(?:[*+-]|\d+[.)])\s+(?=[\[(*_`\"']*\0)", "\1", text)
+    text = re.sub(r"\n\n(?=at your option\b)", " ", text, flags=re.IGNORECASE)
+
+    # The link of "[GPL-3.0](LICENSE-GPL)" names the same license again, without its version.
+    versioned = {name.lower().split("-")[0] for name in names if "-" in name}
+    names = [name for name in names if name not in versioned]
+    is_choice = False
+    for sentence in re.split(r"[.!?;](?=\s|$)|\n\n|\n(?=\s*(?:[*+-]|\d+[.)])\s)", text):
+        here, found = found[: sentence.count("\0")], found[sentence.count("\0") :]
+        if not here:
+            continue
+        if set(names) <= set(_full_names(here)) and _links_all_names(sentence):
+            is_choice = True
+        elif len(_full_names(here)) > 1 or not _CHOICE.search(sentence):
+            # This sentence says something else about one of the licenses, such as "The server is SSPL-1.0".
+            return False
+    return is_choice
+
+
+def _links_all_names(sentence: str) -> bool:
+    first, *gaps, _ = sentence.split("\0")
+    if "\1" in "".join(gaps) and "\1" not in first:
+        return False
+    links = [_FILLER.sub(" ", gap).lower().split() for gap in gaps]
+    if _CHOICE.search(sentence):
+        return all(link in ([], ["or"]) for link in links) or all(link in ([], ["and"]) for link in links)
+    return links[-1] == ["or"] and all(link in ([], ["or"]) for link in links) and "\1" not in sentence

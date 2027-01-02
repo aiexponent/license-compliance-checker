@@ -124,6 +124,19 @@ class TestPolicyUpdateIsEnforced:
             for path in files:
                 path.unlink(missing_ok=True)
 
+    @pytest.mark.parametrize("place", ["    deny: [*a5]\n", "    deny: [MIT]\ndescription: *a5\n"])
+    def test_answer_for_a_policy_with_many_aliases_is_short(self, test_app: TestClient, admin_token: str, place: str):
+        lines = ["x-0: &a0 [x, x]", *(f"x-{n}: &a{n} [{','.join([f'*a{n - 1}'] * 9)}]" for n in range(1, 6))]
+        content = "\n".join(lines) + "\nname: many-aliases\ndisclaimer: d\ncontexts:\n  production:\n" + place
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        body = {"name": "many-aliases", "content": content, "format": "yaml"}
+        response = test_app.post("/policies", headers=headers, json=body)
+        assert response.status_code == (201 if "description" in place else 400)
+        assert len(response.content) < 5_000
+        if response.status_code == 201:
+            assert len(test_app.get("/policies/many-aliases", headers=headers).content) < 5_000
+            assert len(test_app.get("/policies", headers=headers).content) < 50_000
+
     @pytest.mark.parametrize("name", ["../x", "..", "/tmp/lcc-policy-test", "a/../../x", "..\\x"])
     def test_name_cannot_leave_the_policy_folder(self, test_app: TestClient, admin_token: str, temp_dir, name: str):
         before = {path for path in temp_dir.rglob("*.y*ml")}

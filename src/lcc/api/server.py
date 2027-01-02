@@ -42,7 +42,7 @@ from lcc.config import load_config
 from lcc.database.models import Scan
 from lcc.database.repository import ScanRepository
 from lcc.database.session import configure_engine, get_db, init_models, resolve_database_url
-from lcc.policy import PolicyError, PolicyManager
+from lcc.policy import PolicyError, PolicyManager, as_text
 from lcc.worker.progress import ScanProgress
 from lcc.worker.progress_tracker import get_scan_progress
 from lcc.worker.worker import WorkerSettings
@@ -481,9 +481,9 @@ def create_app(config_path: Path | None = None) -> FastAPI:
             summaries.append(
                 PolicySummaryDTO(
                     name=policy.name,
-                    description=str(data.get("description", "")),
-                    status=str(data.get("status", "active")),
-                    lastUpdated=str(data.get("last_updated", "")) or None,
+                    description=as_text(data.get("description", "")),
+                    status=as_text(data.get("status", "active")),
+                    lastUpdated=as_text(data.get("last_updated", "")) or None,
                     disclaimer=str(data.get("disclaimer", "")) or None,
                 )
             )
@@ -514,7 +514,7 @@ def create_app(config_path: Path | None = None) -> FastAPI:
             if isinstance(payload, dict):
                 context_summary.update(
                     {
-                        "description": payload.get("description"),
+                        "description": as_text(payload["description"]) if payload.get("description") else None,
                         "allow": payload.get("allow", []),
                         "review": payload.get("review", []),
                         "deny": payload.get("deny", []),
@@ -526,9 +526,9 @@ def create_app(config_path: Path | None = None) -> FastAPI:
 
         return PolicyDetailDTO(
             name=policy.name,
-            description=str(data.get("description", "")),
-            status=str(data.get("status", "active")),
-            lastUpdated=str(data.get("last_updated", "")) or None,
+            description=as_text(data.get("description", "")),
+            status=as_text(data.get("status", "active")),
+            lastUpdated=as_text(data.get("last_updated", "")) or None,
             disclaimer=str(data.get("disclaimer", "")) or None,
             contexts=contexts,
         )
@@ -554,8 +554,8 @@ def create_app(config_path: Path | None = None) -> FastAPI:
             policy = manager.load_policy(payload.name)
             return PolicySummaryDTO(
                 name=policy.name,
-                description=str(policy.data.get("description", "")),
-                status=str(policy.data.get("status", "active")),
+                description=as_text(policy.data.get("description", "")),
+                status=as_text(policy.data.get("status", "active")),
                 lastUpdated=datetime.now(UTC).isoformat(),
                 disclaimer=str(policy.data.get("disclaimer", "")) or None,
             )
@@ -587,8 +587,8 @@ def create_app(config_path: Path | None = None) -> FastAPI:
             policy = manager.load_policy(policy_name)
             return PolicySummaryDTO(
                 name=policy.name,
-                description=str(policy.data.get("description", "")),
-                status=str(policy.data.get("status", "active")),
+                description=as_text(policy.data.get("description", "")),
+                status=as_text(policy.data.get("status", "active")),
                 lastUpdated=datetime.now(UTC).isoformat(),
                 disclaimer=str(policy.data.get("disclaimer", "")) or None,
             )

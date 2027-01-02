@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import time
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -1130,3 +1131,153 @@ def test_card_with_license_other_next_to_an_mit_file_is_a_warning(project, kind)
     card(project, kind, "other")
     project.write("LICENSE", MIT_TEXT)
     assert project.scan("ai-ml-strict", "--context", "production") == (0, "warning")
+
+
+def readme_scan(project: Project, text: str, policy: str = "permissive") -> tuple[int, str | None]:
+    project.write("LICENSE", MIT_TEXT)
+    project.write("README.md", text)
+    return project.scan(policy, *(["--context", "saas"] if policy == "permissive" else []))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The client (also called the SDK or library) is MIT. The server is SSPL-1.0.",
+        "The library is MIT or Apache-2.0. The server is SSPL-1.0.",
+        "The client is either MIT or Apache-2.0, the server is SSPL-1.0.",
+        "The client is MIT or SSPL-1.0. The server is SSPL-1.0.",
+        "Use the client or the library under MIT, and the server under SSPL-1.0.",
+        "Dual licensed under MIT and Apache-2.0.\n\nThe server is SSPL-1.0.",
+        "Either MIT or Apache-2.0:\n\n- SSPL-1.0 (server)",
+        "The parts are dual licensed:\n\n* MIT for the client\n* SSPL-1.0 for the server",
+        "MIT or Apache-2.0 and SSPL-1.0",
+        "SSPL-1.0 AND (MIT OR Apache-2.0)",
+        "(MIT OR Apache-2.0) AND SSPL-1.0",
+        "MIT, SSPL-1.0",
+        "You have the option to use the MIT client. The server is SSPL-1.0.",
+    ],
+)
+def test_unrelated_or_does_not_hide_a_denied_license(project, text):
+    assert readme_scan(project, f"# X\n\n## License\n\n{text}\n") == (2, "violation")
+
+
+def test_or_that_links_two_terms_does_not_hide_a_denied_license(project):
+    """The text has the form of the README of facebookresearch/esm."""
+    project.write("p.yml", rules("allow: [MIT]\ndeny: [CC-BY-4.0]"))
+    text = (
+        "# X\n\n## License\n\nThis source code is licensed under the MIT license found in the `LICENSE` file.\n\n"
+        "The Atlas (also referred to as the protein atlas or the structure atlas) data is available under a "
+        "CC BY 4.0 license for academic and commercial use.\n"
+    )
+    assert readme_scan(project, text, "p.yml") == (2, "violation")
+
+
+def test_version_choice_of_the_gpl_is_not_a_license_choice(project):
+    project.write("p.yml", rules("allow: [MIT]\ndeny: [GPL-*]"))
+    text = (
+        "# X\n\n## License\n\nReleased under MIT and the GNU General Public License as published by the Free Software "
+        "Foundation, either version 3 of the License, or (at your option) any later version.\n"
+    )
+    assert readme_scan(project, text, "p.yml") == (2, "violation")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Licensed under either of Apache-2.0 or MIT at your option.",
+        "MIT or Apache-2.0",
+        "Dual licensed under MIT and GPL-3.0.",
+        "Dual-licensed under the MIT license and the GNU General Public License v3.",
+        "Licensed under the MIT license or the GPL-3.0.",
+        "MIT, Apache-2.0, or GPL-3.0",
+        "MIT OR GPL-3.0-only",
+        "[MIT](LICENSE-MIT) or [GPL-3.0](LICENSE-GPL)",
+        "Licensed under either of\n\n * Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or "
+        "http://www.apache.org/licenses/LICENSE-2.0)\n * GPL-3.0 ([LICENSE-GPL](LICENSE-GPL))\n\nat your option.",
+    ],
+)
+def test_real_choice_in_a_readme_is_a_choice(project, text):
+    """MIT and Apache-2.0 are allowed and the GPL is denied, so only a choice passes."""
+    project.write("p.yml", rules("allow: [MIT, Apache-2.0]\ndeny: [GPL-3.0]"))
+    assert readme_scan(project, f"# X\n\n## License\n\n{text}\n", "p.yml") == (0, "pass")
+
+
+def test_choice_of_two_allowed_licenses_passes_if_one_is_allowed(project):
+    project.write("p.yml", rules("allow: [MIT]\ndeny: [Apache-2.0]"))
+    for text in ("Licensed under either of Apache-2.0 or MIT at your option.", "MIT or Apache-2.0"):
+        assert readme_scan(project, f"# X\n\n## License\n\n{text}\n", "p.yml") == (0, "pass")
+
+
+@pytest.mark.parametrize(
+    "heading",
+    ["## 7. License", "### 9. License", "## 7 License", "## 7.1 License", "## 7.1. License", "## **7. License**", "<h2>7. License</h2>"],
+)
+def test_numbered_license_heading_is_read(project, heading):
+    assert readme_scan(project, f"# X\n\n{heading}\n\nThe server is SSPL-1.0.\n\n## 8. Contact\n\nx\n") == (2, "violation")
+
+
+@pytest.mark.parametrize("text", ["MIT with the Commons Clause.", "MIT + Commons-Clause", "MIT, with the Common Clause"])
+def test_commons_clause_needs_review(project, text):
+    assert readme_scan(project, f"# X\n\n## License\n\n{text}\n") == (0, "warning")
+
+
+# --- Large values ----------------------------------------------------------
+
+
+def alias_policy(place: str, levels: int = 6) -> str:
+    """A policy of about 300 bytes. Written out, the value in ``place`` has nine times more entries per level."""
+    lines = ["x-0: &a0 [x, x]", *(f"x-{n}: &a{n} [{','.join([f'*a{n - 1}'] * 9)}]" for n in range(1, levels))]
+    return "\n".join(lines) + "\n" + rules(place.replace("BIG", f"*a{levels - 1}"))
+
+
+PLACES = {
+    "deny": "deny: [BIG]",
+    "allow": "allow: [BIG]",
+    "decision": "allow: [MIT]\noverrides: {a: {decision: BIG}}",
+}
+
+
+@pytest.mark.parametrize("place", PLACES)
+def test_error_message_for_a_policy_with_many_aliases_is_short(project, capsys, place):
+    project.write("p.yml", alias_policy(PLACES[place]))
+    tracemalloc.start()
+    try:
+        assert main(["policy", "validate", "p.yml"]) == 1
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert len(capsys.readouterr().out) < 5_000
+    assert peak < 3_000_000
+
+
+def test_default_context_with_many_aliases_gives_a_short_message(project, capsys):
+    text = alias_policy("deny: [MIT]").replace("contexts:", "default_context: *a5\ncontexts:")
+    project.write("p.yml", text)
+    assert main(["policy", "validate", "p.yml"]) == 1
+    assert len(capsys.readouterr().out) < 5_000
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        "deny: [MIT]\ndeny_reasons: {MIT: BIG}",
+        "deny: [MIT]\nexplanation: [BIG]",
+        "deny: [SSPL-1.0]\noverrides: {LICENSE: {decision: violation, reason: BIG, explanation: BIG}}",
+    ],
+)
+def test_decision_text_with_many_aliases_is_short(project, place):
+    project.write("LICENSE", MIT_TEXT)
+    project.write("p.yml", alias_policy(place))
+    assert project.scan("p.yml") == (2, "violation")
+    assert (project.root.parent / "report.json").stat().st_size < 20_000
+
+
+def test_long_names_and_many_mistakes_give_a_short_message(project, capsys):
+    """Every context repeats the same mistakes, and every message repeats the name of its context."""
+    base = "x-a: &a {deny: [" + ", ".join(f"{n}" for n in range(40)) + "]}\n"
+    contexts = "".join(f"  ? {'c' * 2_000}{n}\n  : *a\n" for n in range(40))
+    project.write("p.yml", f"{HEAD}{base}contexts:\n{contexts}")
+    assert main(["policy", "validate", "p.yml"]) == 1
+    text = output(capsys)
+    assert len(text) < 60_000
+    assert "more problems" in text

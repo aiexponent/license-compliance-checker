@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import reprlib
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -160,6 +161,23 @@ class PolicyError(RuntimeError):
     """Raised for invalid policy operations."""
 
 
+# Anchors can make a small policy very large when it is written out, so a message never holds a whole value.
+_MAX_TEXT = 200
+_MAX_ERRORS = 50
+_SHORT = reprlib.Repr()
+_SHORT.maxlevel, _SHORT.maxlist, _SHORT.maxdict, _SHORT.maxstring, _SHORT.maxother = 2, 4, 4, _MAX_TEXT, _MAX_TEXT
+
+
+def as_text(value: object) -> str:
+    """Turn a policy value into text. A list or a mapping is shortened."""
+    return _SHORT.repr(value) if isinstance(value, (list, dict, tuple, set)) else str(value)
+
+
+def _short(value: object) -> str:
+    text = as_text(value)
+    return text if len(text) <= _MAX_TEXT else f"{text[:_MAX_TEXT]}..."
+
+
 def _check_yaml_nodes(root: Any) -> None:
     """Reject repeated keys and anchors that contain themselves.
 
@@ -190,7 +208,7 @@ def _check_yaml_nodes(root: Any) -> None:
                     keys.add(_MERGE_TAG)
                 elif isinstance(key, yaml.ScalarNode):
                     if (key.tag, key.value) in keys:
-                        raise PolicyError(f"Key '{key.value}' is repeated on line {key.start_mark.line + 1}.")
+                        raise PolicyError(f"Key '{_short(key.value)}' is repeated on line {key.start_mark.line + 1}.")
                     keys.add((key.tag, key.value))
                 stack += [(key, False), (value, False)]
         else:
@@ -247,7 +265,7 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     data: dict[str, Any] = {}
     for key, value in pairs:
         if key in data:
-            raise PolicyError(f"Key '{key}' is repeated.")
+            raise PolicyError(f"Key '{_short(key)}' is repeated.")
         data[key] = value
     return data
 
@@ -419,7 +437,7 @@ class PolicyManager:
         if errors:
             raise PolicyError(f"Imported policy invalid: {', '.join(errors)}")
         name = data.get("name") or source.stem
-        dest = self._policy_path(str(name))
+        dest = self._policy_path(as_text(name))
         with _clear_file_errors(dest):
             dest.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
         self._unwritten.pop(dest, None)
@@ -451,15 +469,19 @@ class PolicyManager:
         if not isinstance(contexts, dict) or not contexts:
             errors.append("Policy must define at least one context under 'contexts'.")
         else:
-            for context_name, context_data in contexts.items():
+            for name_in_file, context_data in contexts.items():
+                context_name = _short(name_in_file)
+                if len(errors) >= _MAX_ERRORS:
+                    errors.append("There can be more problems in the other contexts.")
+                    break
                 if not isinstance(context_data, dict):
                     errors.append(f"Context '{context_name}' must be a mapping.")
                     continue
                 for key in context_data:
                     if key not in _CONTEXT_KEYS | _METADATA_KEYS and not str(key).startswith("x-"):
                         errors.append(
-                            f"Context '{context_name}' has an unknown key '{key}', which would be ignored. "
-                            f"Known keys: {', '.join(sorted(_CONTEXT_KEYS))}. For a key of your own, write 'x-{key}'."
+                            f"Context '{context_name}' has an unknown key '{_short(key)}', which would be ignored. "
+                            f"Known keys: {', '.join(sorted(_CONTEXT_KEYS))}. For a key of your own, write 'x-{_short(key)}'."
                         )
                 for key in (*_LIST_KEYS, *_LIST_KEY_ALIASES):
                     value = context_data.get(key)
@@ -469,7 +491,7 @@ class PolicyManager:
                     for item in value or []:
                         problem = _list_item_problem(item, _LIST_KEY_ALIASES.get(key, key))
                         if problem:
-                            errors.append(f"Context '{context_name}' key '{key}' has the item {item!r}. {problem}")
+                            errors.append(f"Context '{context_name}' key '{key}' has the item {_SHORT.repr(item)}. {problem}")
                 for reason_key in ("deny_reasons", "review_reasons"):
                     reasons = context_data.get(reason_key, {})
                     if reasons and not isinstance(reasons, dict):
@@ -482,7 +504,7 @@ class PolicyManager:
                     for component, entry in overrides.items():
                         problem = _override_problem(entry)
                         if problem:
-                            errors.append(f"Context '{context_name}' override for '{component}' {problem}")
+                            errors.append(f"Context '{context_name}' override for '{_short(component)}' {problem}")
                 preference = context_data.get("dual_license_preference", "most_permissive")
                 if preference not in {"most_permissive", "avoid_copyleft", "prefer_order"}:
                     errors.append(
@@ -501,15 +523,15 @@ class PolicyManager:
             if len(set(map(str, contexts))) < len(contexts):
                 errors.append("Two contexts have the same name.")
             default_context = data.get("default_context")
-            if default_context is not None and str(default_context) not in map(str, contexts):
-                errors.append(f"default_context '{default_context}' is not defined under 'contexts'.")
+            if default_context is not None and as_text(default_context) not in map(str, contexts):
+                errors.append(f"default_context '{_short(default_context)}' is not defined under 'contexts'.")
         for key in data:
             if key in _CONTEXT_KEYS - _METADATA_KEYS:
                 errors.append(f"'{key}' must be inside a context under 'contexts'. At the top level it has no effect.")
             elif key not in _TOP_LEVEL_KEYS | _METADATA_KEYS and not str(key).startswith("x-"):
                 errors.append(
-                    f"Unknown key '{key}' at the top level, which would be ignored. "
-                    f"LCC reads: {', '.join(sorted(_TOP_LEVEL_KEYS))}. For a key of your own, write 'x-{key}'."
+                    f"Unknown key '{_short(key)}' at the top level, which would be ignored. "
+                    f"LCC reads: {', '.join(sorted(_TOP_LEVEL_KEYS))}. For a key of your own, write 'x-{_short(key)}'."
                 )
         return errors
 
@@ -545,12 +567,12 @@ class PolicyManager:
     def _path_in_folder(self, name: str, suffix: str) -> Path:
         """Return the path of a policy file. A name that leads out of the policy folder is an error."""
         if name.strip() in {"", ".", ".."} or any(sign in name for sign in "/\\\0"):
-            raise PolicyError(f"{name!r} is not a policy name. A name cannot be empty, '.' or '..', or contain / or \\.")
+            raise PolicyError(f"{_SHORT.repr(name)} is not a policy name. A name cannot be empty, '.' or '..', or contain / or \\.")
         # The file itself can be a link to a shared policy, so the path is normalized but links are not followed.
         folder = os.path.join(os.path.abspath(self.policy_dir), "")
         path = os.path.normpath(os.path.join(folder, f"{name}{suffix}"))
         if not path.startswith(folder):
-            raise PolicyError(f"{name!r} is not a policy name. It leads out of the policy folder.")
+            raise PolicyError(f"{_SHORT.repr(name)} is not a policy name. It leads out of the policy folder.")
         return Path(path)
 
     def _files_named(self, name: str) -> list[Path]:
@@ -621,20 +643,20 @@ def resolve_context(policy: dict[str, Any], context: str | None) -> str:
     reject_empty(context, "The policy context")
     default_context = policy.get("default_context")
     if context is not None:
-        name = str(context)
+        name = as_text(context)
         if name not in contexts:
-            raise PolicyError(f"Unknown policy context '{name}'. Available contexts: {', '.join(contexts)}.")
+            raise PolicyError(f"Unknown policy context '{_short(name)}'. Available contexts: {', '.join(map(_short, contexts))}.")
     elif default_context is not None:
-        name = str(default_context)
+        name = as_text(default_context)
         if name not in contexts:
-            raise PolicyError(f"default_context '{name}' is not defined in the policy.")
+            raise PolicyError(f"default_context '{_short(name)}' is not defined in the policy.")
     elif contexts:
         name = next(iter(contexts))
     else:
         raise PolicyError("The policy has no contexts.")
     if not _has_rules(contexts[name]):
         raise PolicyError(
-            f"Context '{name}' has no rules, so it would deny nothing. Add a 'deny' or 'allow' list. "
+            f"Context '{_short(name)}' has no rules, so it would deny nothing. Add a 'deny' or 'allow' list. "
             "To accept every license on purpose, write allow: ['*']."
         )
     return name
@@ -695,17 +717,17 @@ def evaluate_policy(
         problem = _override_problem(override_entry)
         if not isinstance(override_entry, dict):
             override_entry = {}
-        reasons = [override_entry.get("reason", "Component-level override applied.")]
+        reasons = [as_text(override_entry.get("reason") or "Component-level override applied.")]
         if problem:
             reasons.append(f"The override {problem}")
         return PolicyDecision(
             # An override that LCC cannot read must not let a license through.
             status="violation" if problem else _DECISIONS[override_entry.get("decision", "warning")],
             context=context_name,
-            chosen_license=override_entry.get("license"),
+            chosen_license=as_text(override_entry["license"]) if override_entry.get("license") else None,
             reasons=reasons,
             disclaimer=str(policy.get("disclaimer")) if policy.get("disclaimer") is not None else None,
-            explanation=override_entry.get("explanation"),
+            explanation=as_text(override_entry["explanation"]) if override_entry.get("explanation") else None,
             override="component",
         )
 
@@ -755,13 +777,13 @@ def _clear_file_errors(path: Path) -> Iterator[None]:
 
 def _ensure_list(value: object) -> list[str]:
     if isinstance(value, list):
-        return [str(item) for item in value]
+        return [as_text(item) for item in value]
     return []
 
 
 def _ensure_mapping(value: object) -> dict[str, str]:
     if isinstance(value, dict):
-        return {str(key): str(val) for key, val in value.items()}
+        return {str(key): as_text(val) for key, val in value.items()}
     return {}
 
 
@@ -806,7 +828,7 @@ def _unused_reasons(context_data: dict[str, Any]) -> list[str]:
             # With an allow list, a license that no list names needs review, and then LCC shows this reason.
             if key == "review_reasons" and allow and not _covers(allow, name):
                 continue
-            problems.append(f"key '{key}' has a reason for '{name}', but '{target}' does not list it. Add it to '{target}'.")
+            problems.append(f"key '{key}' has a reason for '{_short(name)}', but '{target}' does not list it. Add it to '{target}'.")
     return problems
 
 
@@ -830,14 +852,14 @@ def _override_problem(entry: object) -> str | None:
     ]
     if unknown and _DATE_LIMIT.search(unknown[0].lower().replace("-", "_")):
         return (
-            f"has the key '{unknown[0]}', but LCC does not start or end an override by date. The override would stay in "
-            f"force. Remove the key, and delete the override when it ends. To keep the date as a note, write 'x-{unknown[0]}'."
+            f"has the key '{_short(unknown[0])}', but LCC does not start or end an override by date. The override would stay in "
+            f"force. Remove the key, and delete the override when it ends. To keep the date as a note, write 'x-{_short(unknown[0])}'."
         )
     if unknown:
-        return f"has an unknown key '{unknown[0]}'. Known keys: {', '.join(sorted(_OVERRIDE_KEYS))}."
+        return f"has an unknown key '{_short(unknown[0])}'. Known keys: {', '.join(sorted(_OVERRIDE_KEYS))}."
     decision = entry.get("decision", "warning")
     if not isinstance(decision, str) or decision not in _DECISIONS:
-        return f"has the decision {decision!r}. Use pass, warning or violation (allow, review and deny mean the same)."
+        return f"has the decision {_SHORT.repr(decision)}. Use pass, warning or violation (allow, review and deny mean the same)."
     return None
 
 
@@ -871,7 +893,7 @@ def _with_canonical_keys(data: dict[str, Any]) -> dict[str, Any]:
     return {
         **data,
         "contexts": contexts,
-        **({"default_context": str(default_context)} if default_context is not None else {}),
+        **({"default_context": as_text(default_context)} if default_context is not None else {}),
     }
 
 
@@ -1107,5 +1129,5 @@ def _resolve_context_explanation(context_data: dict[str, object]) -> str | None:
     if isinstance(explanation, str):
         return explanation
     if isinstance(explanation, list):
-        return " ".join(str(item) for item in explanation)
+        return " ".join(as_text(item) for item in explanation)
     return None
