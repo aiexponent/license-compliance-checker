@@ -18,18 +18,19 @@ Rust ecosystem detector implementation.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, MutableMapping, Sequence
+import os
+from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
-try:
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover
-    import tomli as tomllib  # type: ignore
-
-from lcc.detection.base import Detector
+from lcc.detection.base import Detector, dependency_depths
 from lcc.models import Component, ComponentType
+from lcc.resolution.assets import NO_REGISTRY_KEY, PROJECT_KEY
+from lcc.resolution.filesystem import DECLARED_KEY
 
-DependencySpec = tuple[str, str | None, dict[str, object]]
+# Cargo also reads the old spelling with "_".
+_SECTIONS = ("dependencies", "dev-dependencies", "build-dependencies", "dev_dependencies", "build_dependencies")
+_DETAILS = ("git", "path", "features", "optional", "default-features", "registry", "package")
 
 
 class CargoDetector(Detector):
@@ -40,241 +41,121 @@ class CargoDetector(Detector):
     def __init__(self) -> None:
         super().__init__(name="cargo")
 
-    def supports(self, project_root: Path) -> bool:  # pragma: no cover - simple predicate
-        return (project_root / "Cargo.toml").exists() or any(project_root.glob("**/Cargo.toml"))
+    def supports(self, project_root: Path) -> bool:
+        return bool(self.find(project_root, "Cargo.toml", "Cargo.lock"))
 
     def discover(self, project_root: Path) -> Sequence[Component]:
-        components: dict[tuple[str, str], Component] = {}
-        # Track names declared in Cargo.toml [dependencies] sections (direct deps)
-        manifest_direct_names: set[str] = set()
+        components: dict[tuple[bool, str, str], Component] = {}
 
-        for manifest in self._collect_manifests(project_root):
-            for name, version, metadata in self._parse_manifest(manifest):
-                key = (name, version or "*")
-                if key not in components:
-                    components[key] = Component(
-                        type=ComponentType.RUST,
-                        name=name,
-                        version=version or "*",
-                        metadata={"sources": []},
-                        path=manifest,
-                    )
-                    components[key].metadata["project_root"] = str(project_root)
-                source_entry = {"source": str(manifest.relative_to(project_root)), **metadata}
-                source_entry["project_root"] = str(project_root)
-                components[key].metadata.setdefault("sources", []).append(source_entry)
-                # Track direct dep names from dependency sections (not package declarations)
-                section = metadata.get("section", "")
-                if section in ("dependencies", "dev-dependencies", "build-dependencies") or str(section).startswith("target"):
-                    manifest_direct_names.add(name)
+        def add_source(component: Component, path: Path, metadata: dict[str, Any]) -> None:
+            source = path.relative_to(project_root).as_posix()
+            component.metadata["sources"].append({"source": source, **metadata, "project_root": str(project_root)})
 
-        # Build Cargo.lock dependency graph for depth calculation
-        cargo_dep_graph: dict[str, list[str]] = {}
-        lock_file = project_root / "Cargo.lock"
-        if lock_file.exists():
-            for name, version, metadata in self._parse_lock(lock_file):
-                key = (name, version or "*")
-                if key not in components:
-                    components[key] = Component(
-                        type=ComponentType.RUST,
-                        name=name,
-                        version=version or "*",
-                        metadata={"sources": []},
-                        path=lock_file,
-                    )
-                    components[key].metadata["project_root"] = str(project_root)
-                source_entry = {"source": str(lock_file.relative_to(project_root)), **metadata}
-                source_entry["project_root"] = str(project_root)
-                components[key].metadata.setdefault("sources", []).append(source_entry)
-            # Build dependency graph from lock file
-            cargo_dep_graph = self._build_cargo_dependency_graph(lock_file)
+        def new(path: Path, name: str, version: str | None) -> Component:
+            metadata = {"sources": [], "project_root": str(project_root)}
+            return Component(type=ComponentType.RUST, name=name, version=version or "*", path=path, metadata=metadata)
 
-        # Compute depths from the dependency graph
-        depth_map: dict[str, int] = {}
-        parent_map: dict[str, list[str]] = {}
-        if cargo_dep_graph:
-            depth_map, parent_map = self._compute_cargo_dependency_depths(
-                manifest_direct_names, cargo_dep_graph,
-            )
+        def add(path: Path, name: str, version: str | None, metadata: dict[str, Any], *, is_local: bool) -> None:
+            key = (is_local, name, version or "*")
+            if key not in components:
+                components[key] = new(path, name, version)
+                if is_local:
+                    components[key].metadata[NO_REGISTRY_KEY] = True
+            add_source(components[key], path, metadata)
 
-        # Assign dependency depth metadata
-        for component in components.values():
-            comp_name = component.name
-            is_direct = comp_name in manifest_direct_names
-            # Determine source type
-            source_files = [s.get("source", "") for s in component.metadata.get("sources", [])]
-            has_manifest = any(
-                "Cargo.toml" in str(s)
-                for s in source_files
-            )
-            has_lockfile = any(
-                "Cargo.lock" in str(s)
-                for s in source_files
-            )
-            if has_manifest and has_lockfile:
-                dep_source = "both"
-            elif has_lockfile:
-                dep_source = "lockfile"
-            else:
-                dep_source = "manifest"
+        manifests = {path.parent: data for path in self.find(project_root, "Cargo.toml") if (data := self.read_toml(path)) is not None}
 
-            component.metadata["is_direct"] = is_direct
-            component.metadata["dependency_depth"] = depth_map.get(comp_name, 0 if is_direct else 1)
-            component.metadata["parent_packages"] = parent_map.get(comp_name, [])
-            component.metadata["dependency_source"] = dep_source
-
-        return list(components.values())
-
-    # -------------------------
-    # Dependency depth helpers
-    # -------------------------
-
-    def _build_cargo_dependency_graph(self, lock_path: Path) -> dict[str, list[str]]:
-        """Build a dependency graph from Cargo.lock [[package]] entries.
-
-        Returns a mapping of package name -> list of dependency names.
-        """
-        graph: dict[str, list[str]] = {}
-        try:
-            content = tomllib.loads(lock_path.read_text(encoding="utf-8"))
-        except Exception:
-            return graph
-        package_list = content.get("package")
-        if not isinstance(package_list, list):
-            return graph
-        for package in package_list:
-            if not isinstance(package, dict):
-                continue
+        # The crates of the project come first, because others can point at them.
+        own: dict[Path, Component] = {}
+        for folder, data in manifests.items():
+            package = _table(data, "package")
             name = package.get("name")
             if not isinstance(name, str):
                 continue
-            deps: list[str] = []
-            dep_list = package.get("dependencies", [])
-            if isinstance(dep_list, list):
-                for dep_entry in dep_list:
-                    if isinstance(dep_entry, str):
-                        # Format: "name version" or "name version source"
-                        dep_name = dep_entry.split()[0]
-                        deps.append(dep_name)
-            graph[name] = deps
-        return graph
+            shared = _table(_workspace(folder, manifests), "package")
+            version, declared = (_inherited(package, shared, key) for key in ("version", "license"))
+            # "MIT/Apache-2.0" is the old way to write a choice. Cargo reads it as OR.
+            declared = declared.replace("/", " OR ") if declared else None
+            own[folder] = component = new(folder / "Cargo.toml", name, version)
+            component.metadata[PROJECT_KEY] = True
+            component.metadata[DECLARED_KEY] = declared
+            details = {key: value for key, value in {"edition": package.get("edition"), "license": declared}.items() if isinstance(value, str)}
+            add_source(component, folder / "Cargo.toml", {"type": "package", **details})
 
-    def _compute_cargo_dependency_depths(
-        self,
-        direct_names: set[str],
-        dep_graph: dict[str, list[str]],
-    ) -> tuple[dict[str, int], dict[str, list[str]]]:
-        """BFS from direct dependencies to compute depth and parent_packages."""
-        from collections import deque
-
-        depth_map: dict[str, int] = {}
-        parent_map: dict[str, list[str]] = {}
-
-        queue: deque[str] = deque()
-        for name in direct_names:
-            depth_map[name] = 0
-            parent_map[name] = []
-            queue.append(name)
-
-        while queue:
-            current = queue.popleft()
-            current_depth = depth_map[current]
-            for child in dep_graph.get(current, []):
-                if child not in depth_map:
-                    depth_map[child] = current_depth + 1
-                    parent_map[child] = [current]
-                    queue.append(child)
-                else:
-                    if current not in parent_map.get(child, []):
-                        parent_map.setdefault(child, []).append(current)
-
-        return depth_map, parent_map
-
-    def _collect_manifests(self, project_root: Path) -> Iterable[Path]:
-        manifest = project_root / "Cargo.toml"
-        if manifest.exists():
-            yield manifest
-        yield from project_root.glob("**/Cargo.toml")
-
-    def _parse_manifest(self, path: Path) -> Iterable[DependencySpec]:
-        try:
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
-        except (tomllib.TOMLDecodeError, FileNotFoundError):
-            return []
-        results: list[DependencySpec] = []
-
-        package = data.get("package", {})
-        if isinstance(package, dict):
-            name = package.get("name")
-            version = package.get("version")
-            if isinstance(name, str):
-                metadata: dict[str, object] = {"type": "package"}
-                if isinstance(package.get("edition"), str):
-                    metadata["edition"] = package["edition"]
-                if isinstance(package.get("license"), str):
-                    metadata["license"] = package["license"]
-                results.append((name, version if isinstance(version, str) else None, metadata))
-
-        for section_name in ("dependencies", "dev-dependencies", "build-dependencies", "target"):
-            section = data.get(section_name)
-            if isinstance(section, dict):
-                results.extend(self._parse_dependencies(section, section_name))
-
-        workspace = data.get("workspace", {})
-        if isinstance(workspace, dict):
-            members = workspace.get("members")
-            if isinstance(members, list):
-                for member in members:
-                    if isinstance(member, str):
-                        metadata_ws: dict[str, object] = {"workspace_member": member}
-                        results.append((member, None, metadata_ws))
-
-        return results
-
-    def _parse_dependencies(self, section: MutableMapping[str, object], label: str) -> Iterable[DependencySpec]:
-        results: list[DependencySpec] = []
-        for name, value in section.items():
-            metadata: dict[str, object] = {"section": label}
-            version: str | None = None
-            if isinstance(value, str):
-                version = value
-            elif isinstance(value, dict):
-                version_value = value.get("version")
-                if isinstance(version_value, str):
-                    version = version_value
-                if value.get("git"):
-                    metadata["git"] = value["git"]
-                if value.get("path"):
-                    metadata["path"] = value["path"]
-                if value.get("features"):
-                    metadata["features"] = value["features"]
-                if value.get("optional"):
-                    metadata["optional"] = value["optional"]
-                if value.get("default-features") is not None:
-                    metadata["default_features"] = value["default-features"]
-                if value.get("registry"):
-                    metadata["registry"] = value["registry"]
-            results.append((name, version, metadata))
-        return results
-
-    def _parse_lock(self, path: Path) -> Iterable[DependencySpec]:
-        try:
-            content = tomllib.loads(path.read_text(encoding="utf-8"))
-        except (tomllib.TOMLDecodeError, FileNotFoundError):
-            return []
-        package_list = content.get("package")
-        results: list[DependencySpec] = []
-        if isinstance(package_list, list):
-            for package in package_list:
-                if not isinstance(package, dict):
+        direct: set[str] = set()
+        for folder, data in manifests.items():
+            shared = _table(_workspace(folder, manifests), "dependencies")
+            for section, alias, value in self._dependencies(folder / "Cargo.toml", data):
+                place = folder
+                if isinstance(value, dict) and value.get("workspace") is True:
+                    place = next((top for top in (folder, *folder.parents) if _table(manifests.get(top, {}), "workspace")), folder)
+                    value = shared.get(alias, {})
+                details = value if isinstance(value, dict) else {"version": value}
+                # "alias = { package = 'real-name' }"
+                name = details.get("package") or alias
+                metadata = {"section": section, **{key.replace("-", "_"): details[key] for key in _DETAILS if details.get(key) is not None}}
+                direct.add(name)
+                target = own.get(Path(os.path.normpath(place / str(details["path"])))) if details.get("path") else None
+                if target is not None:
+                    add_source(target, folder / "Cargo.toml", metadata)
                     continue
-                name = package.get("name")
-                version = package.get("version")
-                if isinstance(name, str) and isinstance(version, str):
-                    metadata: dict[str, object] = {"source": "Cargo.lock"}
-                    if isinstance(package.get("source"), str):
-                        metadata["source_url"] = package["source"]
-                    if isinstance(package.get("checksum"), str):
-                        metadata["checksum"] = package["checksum"]
-                    results.append((name, version, metadata))
-        return results
+                is_local = bool(details.get("path") or details.get("git"))
+                version = details.get("version")
+                add(folder / "Cargo.toml", name, version if isinstance(version, str) and not is_local else None, metadata, is_local=is_local)
+
+        children: dict[str, list[str]] = {}
+        for path in self.find(project_root, "Cargo.lock"):
+            lock = self.read_toml(path) or {}
+            packages = lock.get("package")
+            for package in packages if isinstance(packages, list) else ():
+                name, version, source = package.get("name"), package.get("version"), package.get("source")
+                if not isinstance(name, str) or not isinstance(version, str):
+                    self.report_problem(path, f"this package has no name or no version: {str(name)[:100]}")
+                    continue
+                needs = package.get("dependencies")
+                children[name] = [str(item).split()[0] for item in needs if str(item).strip()] if isinstance(needs, list) else []
+                metadata = {"source_url": source} if isinstance(source, str) else {}
+                if isinstance(package.get("checksum"), str):
+                    metadata["checksum"] = package["checksum"]
+                # Cargo writes no source for a crate on disk.
+                crate = next((item for item in own.values() if (item.name, item.version) == (name, version)), None) if source is None else None
+                if crate is not None:
+                    add_source(crate, path, metadata)
+                else:
+                    add(path, name, version, metadata, is_local=source is None or str(source).startswith("git+"))
+
+        found = [*own.values(), *components.values()]
+        depths, parents = dependency_depths(direct, children) if children else ({}, {})
+        for component in found:
+            in_lock = {str(item["source"]).endswith("Cargo.lock") for item in component.metadata["sources"]}
+            is_direct = component.name in direct
+            component.metadata["is_direct"] = is_direct
+            component.metadata["dependency_depth"] = depths.get(component.name, 0 if is_direct else 1)
+            component.metadata["parent_packages"] = parents.get(component.name, [])
+            component.metadata["dependency_source"] = "both" if len(in_lock) == 2 else "lockfile" if True in in_lock else "manifest"
+        return found
+
+    def _dependencies(self, path: Path, data: dict[str, Any]) -> Iterator[tuple[str, str, Any]]:
+        """Every dependency as section, name and value. ``[target.'cfg(unix)'.dependencies]`` has the same sections again."""
+        for prefix, table in (("", data), *((f"target.{name}.", value) for name, value in _table(data, "target").items())):
+            for section in _SECTIONS if isinstance(table, dict) else ():
+                for name, value in self.read_table(path, table, section).items():
+                    yield f"{prefix}{section}", name, value
+
+
+def _table(data: dict[str, Any], key: str) -> dict[str, Any]:
+    value = data.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _workspace(folder: Path, manifests: dict[Path, dict[str, Any]]) -> dict[str, Any]:
+    """The ``[workspace]`` table that a crate belongs to: its own, or the nearest one above it."""
+    return next((table for top in (folder, *folder.parents) if (table := _table(manifests.get(top, {}), "workspace"))), {})
+
+
+def _inherited(package: dict[str, Any], shared: dict[str, Any], key: str) -> str | None:
+    """A value of ``[package]``. ``license.workspace = true`` takes it from the workspace."""
+    value = package.get(key)
+    if isinstance(value, dict) and value.get("workspace") is True:
+        value = shared.get(key)
+    return value if isinstance(value, str) else None

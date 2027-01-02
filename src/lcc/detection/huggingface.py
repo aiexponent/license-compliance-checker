@@ -24,7 +24,9 @@ Looks for:
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
 from pathlib import Path
 
@@ -32,6 +34,11 @@ from lcc.detection.base import Detector
 from lcc.models import Component, ComponentType
 
 logger = logging.getLogger(__name__)
+
+_WEIGHT_FILES = ("*.gguf", "*.onnx")
+_MODEL_WEIGHTS = re.compile(
+    r"pytorch_model(?:-.*)?\.bin|model(?:-.*)?\.safetensors|tf_model\.h5|flax_model\.msgpack|model\.ckpt"
+)
 
 
 class HuggingFaceDetector(Detector):
@@ -57,34 +64,20 @@ class HuggingFaceDetector(Detector):
         Returns:
             True if HF model files are present
         """
-        if not path.is_dir():
-            return False
+        return path.is_dir() and bool(self._model_folders(path) or self.find(path, *_WEIGHT_FILES))
 
-        # Check for config.json (primary indicator)
-        config_file = path / "config.json"
-        if config_file.exists():
-            # Verify it's likely a model by checking for weight files
-            weight_patterns = [
-                "pytorch_model.bin",
-                "model.safetensors",
-                "tf_model.h5",
-                "flax_model.msgpack",
-                "model.ckpt",
-            ]
-            for pattern in weight_patterns:
-                if (path / pattern).exists():
-                    return True
-
-            # Also check for sharded models
-            if list(path.glob("pytorch_model-*.bin")):
-                return True
-            if list(path.glob("model-*.safetensors")):
-                return True
-
-        # Also support GGUF (Ollama/llama.cpp) and ONNX model files
-        if any(path.rglob("*.gguf")):
-            return True
-        return bool(any(path.rglob("*.onnx")))
+    def _model_folders(self, root: Path) -> list[Path]:
+        """The folders at any depth that hold a config.json and the weights that go with it."""
+        weights = {path.parent for path in self.find(root, *_WEIGHT_FILES)}
+        folders = []
+        for config in self.find(root, "config.json"):
+            folder = config.parent
+            names = [item.name for item in folder.iterdir()]
+            # A model repository can keep its ONNX or GGUF files in a subfolder. The name "config.json" alone says little.
+            has_weights_below = any(folder == place or folder in place.parents for place in weights)
+            if any(_MODEL_WEIGHTS.fullmatch(name) for name in names) or (has_weights_below and (folder == root or _is_model_config(config))):
+                folders.append(folder)
+        return folders
 
     def discover(self, path: Path) -> list[Component]:
         """
@@ -96,25 +89,14 @@ class HuggingFaceDetector(Detector):
         Returns:
             List of Component objects representing models
         """
-        if not self.supports(path):
-            return []
+        components: list[Component] = []
+        for weights in self.find(path, *_WEIGHT_FILES):
+            components.extend(self._discover_gguf(weights) if weights.suffix == ".gguf" else self._discover_onnx(weights))
+        components.extend(self._discover_model(folder) for folder in self._model_folders(path))
+        return components
 
-        components = []
-
-        # Discover GGUF models
-        gguf_files = list(path.rglob("*.gguf"))
-        for gguf_path in gguf_files:
-            components.extend(self._discover_gguf(gguf_path))
-
-        # Discover ONNX models
-        onnx_files = list(path.rglob("*.onnx"))
-        for onnx_path in onnx_files:
-            components.extend(self._discover_onnx(onnx_path))
-
-        # If we already found GGUF/ONNX components but no HF config, return early
-        if components and not (path / "config.json").exists():
-            return components
-
+    def _discover_model(self, path: Path) -> Component:
+        """Create a Component for a folder with a config.json and weights."""
         # Parse config.json for model info
         config_file = path / "config.json"
         model_info = self._parse_config(config_file)
@@ -171,7 +153,7 @@ class HuggingFaceDetector(Detector):
         if (path / ".git").exists():
             metadata["repository_url"] = self._extract_git_url(path)
 
-        component = Component(
+        return Component(
             type=ComponentType.AI_MODEL,
             name=model_name,
             version=version,
@@ -180,29 +162,9 @@ class HuggingFaceDetector(Detector):
             metadata=metadata,
         )
 
-        components.append(component)
-
-        return components
-
     def _parse_config(self, config_file: Path) -> dict:
-        """
-        Parse config.json file.
-
-        Args:
-            config_file: Path to config.json
-
-        Returns:
-            Parsed configuration dict
-        """
-        if not config_file.exists():
-            return {}
-
-        try:
-            import json
-            with open(config_file, encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return {}
+        """The content of config.json. Empty when there is none or it cannot be read."""
+        return (self.read_json(config_file) or {}) if config_file.exists() else {}
 
     def _parse_model_card(self, readme_file: Path) -> dict:
         """
@@ -222,8 +184,8 @@ class HuggingFaceDetector(Detector):
             card_info = parse_model_card(readme_file)
             if card_info:
                 return card_info.to_dict()
-        except Exception:
-            pass
+        except Exception as error:
+            self.report_problem(readme_file, f"the model card cannot be read ({error})")
 
         return {}
 
@@ -421,6 +383,15 @@ class HuggingFaceDetector(Detector):
         return ""
 
 
+def _is_model_config(path: Path) -> bool:
+    """True for a config.json that describes a model, and not the settings of a program."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(data, dict) and bool(data.get("architectures") or data.get("model_type"))
+
+
 class HuggingFaceReferenceDetector(Detector):
     """
     Detector for HuggingFace models referenced by Hub ID in source code.
@@ -433,7 +404,7 @@ class HuggingFaceReferenceDetector(Detector):
     retrieve license and metadata without requiring a local download.
     """
 
-    _SOURCE_EXTENSIONS = {".py", ".yaml", ".yml", ".json"}
+    _SOURCE_FILES = ("*.py", "*.yaml", "*.yml", "*.json")
     _SKIP_DIRS = {
         ".git", "__pycache__", ".tox", ".venv", "venv", "node_modules",
         ".mypy_cache", ".pytest_cache", "dist", "build", ".eggs",
@@ -470,11 +441,11 @@ class HuggingFaceReferenceDetector(Detector):
         # Collect all model IDs found across source files
         all_model_ids: set[str] = set()
 
-        for source_file in self._walk_source_files(path):
-            try:
-                content = source_file.read_text(encoding="utf-8", errors="replace")
-            except OSError as exc:
-                logger.debug("Could not read %s: %s", source_file, exc)
+        for source_file in self.find(path, *self._SOURCE_FILES, skip=self._SKIP_DIRS):
+            # A link to nowhere holds no code.
+            is_dangling = os.path.islink(source_file) and not os.path.exists(source_file)
+            content = None if is_dangling else self.read_text(source_file, errors="replace")
+            if content is None:
                 continue
 
             ids = extract_model_ids_from_source(content)
@@ -522,17 +493,3 @@ class HuggingFaceReferenceDetector(Detector):
             components.append(component)
 
         return components
-
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
-
-    def _walk_source_files(self, root: Path):
-        """Yield source files under *root*, skipping common non-source dirs."""
-        for item in root.iterdir():
-            if item.is_dir():
-                if item.name in self._SKIP_DIRS:
-                    continue
-                yield from self._walk_source_files(item)
-            elif item.is_file() and item.suffix in self._SOURCE_EXTENSIONS:
-                yield item

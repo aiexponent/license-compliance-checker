@@ -18,7 +18,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import threading
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -58,12 +61,12 @@ class FileCache(BaseCache):
 
     def get(self, key: str) -> Any | None:
         path = self._key_path(key)
-        if not path.exists():
-            return None
         try:
             with path.open("r", encoding="utf-8") as handle:
                 payload = json.load(handle)
-        except json.JSONDecodeError:
+        except FileNotFoundError:
+            return None
+        except ValueError:
             path.unlink(missing_ok=True)
             return None
         if isinstance(payload, dict) and "value" in payload and "expires_at" in payload:
@@ -73,7 +76,11 @@ class FileCache(BaseCache):
                 return None
             return payload.get("value")
         # Backwards compatibility with older cache entries without metadata
-        if self.default_ttl > 0 and time.time() - path.stat().st_mtime > self.default_ttl:
+        try:
+            age = time.time() - path.stat().st_mtime
+        except FileNotFoundError:
+            return None
+        if self.default_ttl > 0 and age > self.default_ttl:
             path.unlink(missing_ok=True)
             return None
         return payload
@@ -86,8 +93,19 @@ class FileCache(BaseCache):
             payload = {"value": value, "expires_at": time.time() + ttl}
         else:
             payload = {"value": value, "expires_at": None}
-        with path.open("w", encoding="utf-8") as handle:
-            json.dump(payload, handle)
+        # Other threads and other scans read the same folder. They see the old file or the whole new one, never a part.
+        part = path.with_name(f"{path.stem}.{uuid.uuid4().hex}.tmp")
+        try:
+            with part.open("w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            try:
+                os.replace(part, path)
+            except PermissionError:
+                # Windows does not replace a file that another thread reads. That file has the same answer.
+                if not path.exists():
+                    raise
+        finally:
+            part.unlink(missing_ok=True)
 
 
 class RedisCache(BaseCache):
@@ -124,6 +142,7 @@ class Cache(BaseCache):
     def __init__(self, config: LCCConfig, ttl_seconds: int = 3600) -> None:
         self.config = config
         self.ttl_seconds = ttl_seconds
+        self._lock = threading.Lock()
         self.metrics = {
             "hits": {"redis": 0, "file": 0},
             "misses": {"redis": 0, "file": 0},
@@ -147,34 +166,38 @@ class Cache(BaseCache):
             self.config.cache_dir = fallback
         self.file_backend = FileCache(cache_dir, ttl_seconds)
 
+    def _count(self, category: str, backend: str) -> None:
+        with self._lock:
+            self.metrics[category][backend] += 1
+
     def get(self, key: str) -> Any | None:
         value: Any | None = None
         if self.redis_backend is not None:
             value = self.redis_backend.get(key)
             if value is not None:
-                self.metrics["hits"]["redis"] += 1
+                self._count("hits", "redis")
                 return value
-            self.metrics["misses"]["redis"] += 1
+            self._count("misses", "redis")
 
         value = self.file_backend.get(key)
         if value is not None:
-            self.metrics["hits"]["file"] += 1
+            self._count("hits", "file")
             if self.redis_backend is not None:
                 ttl = self._resolve_ttl(key)
                 self.redis_backend.set(key, value, ttl)
-                self.metrics["writes"]["redis"] += 1
+                self._count("writes", "redis")
             return value
 
-        self.metrics["misses"]["file"] += 1
+        self._count("misses", "file")
         return None
 
     def set(self, key: str, value: Any, ttl_seconds: int | None = None) -> None:
         ttl = ttl_seconds if ttl_seconds is not None else self._resolve_ttl(key)
         self.file_backend.set(key, value, ttl)
-        self.metrics["writes"]["file"] += 1
+        self._count("writes", "file")
         if self.redis_backend is not None:
             self.redis_backend.set(key, value, ttl)
-            self.metrics["writes"]["redis"] += 1
+            self._count("writes", "redis")
 
     def get_or_fetch(self, key: str, fetcher: Callable[[], Any]) -> Any:
         cached = self.get(key)
@@ -193,4 +216,5 @@ class Cache(BaseCache):
     def _resolve_ttl(self, key: str) -> int:
         overrides = getattr(self.config, "cache_ttls", {}) or {}
         prefix = key.split("::", 1)[0]
-        return int(overrides.get(prefix, self.ttl_seconds))
+        # "npm-latest" uses the setting for "npm" when it has none of its own.
+        return int(overrides.get(prefix, overrides.get(prefix.split("-")[0], self.ttl_seconds)))

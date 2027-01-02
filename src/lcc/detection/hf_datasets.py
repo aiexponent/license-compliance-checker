@@ -24,7 +24,6 @@ Looks for:
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
@@ -55,26 +54,26 @@ class HuggingFaceDatasetDetector(Detector):
         Returns:
             True if HF dataset files are present
         """
-        if not path.is_dir():
-            return False
+        return path.is_dir() and bool(self._dataset_folders(path))
 
-        # Check for dataset_infos.json (primary indicator)
-        if (path / "dataset_infos.json").exists():
-            return True
+    def _dataset_folders(self, root: Path) -> list[Path]:
+        """The folders at any depth that hold a dataset.
 
-        # Check for README.md with dataset card markers
-        readme = path / "README.md"
-        if readme.exists():
-            try:
-                content = readme.read_text(encoding="utf-8")
-                # Look for dataset card markers
-                if "dataset_info:" in content or "task_categories:" in content:
-                    return True
-            except Exception:
-                pass
+        ``.arrow`` files without a card or dataset_infos.json belong to their own
+        folder. The scanned folder never stands in for them.
+        """
+        folders = [path.parent for path in self.find(root, "dataset_infos.json")]
+        folders += [path.parent for path in self.find(root, "README.md") if self._is_dataset_card(path, is_top=path.parent == root)]
+        for arrow in self.find(root, "*.arrow"):
+            if not any(folder in folders for folder in arrow.parents):
+                folders.append(arrow.parent)
+        return sorted(set(folders))
 
-        # Check for .arrow files (datasets library format)
-        return bool(list(path.glob("**/*.arrow")))
+    def _is_dataset_card(self, readme: Path, *, is_top: bool) -> bool:
+        content = self.read_text(readme, errors="replace") or ""
+        # Below the top folder a README may only talk about datasets, so the words must be in the card's own header.
+        header = content if is_top else content.split("\n---", 1)[0] if content.startswith("---") else ""
+        return "dataset_info:" in header or "task_categories:" in header
 
     def discover(self, path: Path) -> list[Component]:
         """
@@ -86,11 +85,10 @@ class HuggingFaceDatasetDetector(Detector):
         Returns:
             List of Component objects representing datasets
         """
-        if not self.supports(path):
-            return []
+        return [self._discover_dataset(folder) for folder in self._dataset_folders(path)]
 
-        components = []
-
+    def _discover_dataset(self, path: Path) -> Component:
+        """Create a Component for one dataset folder."""
         # Parse dataset_infos.json for dataset info
         dataset_infos_file = path / "dataset_infos.json"
         dataset_info = self._parse_dataset_infos(dataset_infos_file)
@@ -145,7 +143,7 @@ class HuggingFaceDatasetDetector(Detector):
         if (path / ".git").exists():
             metadata["repository_url"] = self._extract_git_url(path)
 
-        component = Component(
+        return Component(
             type=ComponentType.DATASET,
             name=dataset_name,
             version=version,
@@ -153,10 +151,6 @@ class HuggingFaceDatasetDetector(Detector):
             path=path,
             metadata=metadata,
         )
-
-        components.append(component)
-
-        return components
 
     def _parse_dataset_infos(self, infos_file: Path) -> dict:
         """
@@ -171,18 +165,10 @@ class HuggingFaceDatasetDetector(Detector):
         if not infos_file.exists():
             return {}
 
-        try:
-            with open(infos_file, encoding="utf-8") as f:
-                data = json.load(f)
-                # dataset_infos.json usually has config names as keys
-                # Get the first config's info
-                if data:
-                    first_config = next(iter(data.values()))
-                    return first_config
-        except Exception:
-            pass
-
-        return {}
+        # dataset_infos.json usually has config names as keys. Take the first one.
+        data = (self.read_json(infos_file) or {}) if infos_file.exists() else {}
+        first_config = next(iter(data.values()), None)
+        return first_config if isinstance(first_config, dict) else {}
 
     def _parse_dataset_card(self, readme_file: Path) -> dict:
         """
@@ -202,8 +188,8 @@ class HuggingFaceDatasetDetector(Detector):
             card_info = parse_dataset_card(readme_file)
             if card_info:
                 return card_info.to_dict()
-        except Exception:
-            pass
+        except Exception as error:
+            self.report_problem(readme_file, f"the dataset card cannot be read ({error})")
 
         return {}
 

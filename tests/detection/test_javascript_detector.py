@@ -52,7 +52,7 @@ class JavaScriptDetectorTests(unittest.TestCase):
                 """
 react@^18.2.0:
   version "18.2.0"
-  resolved "https://registry.yarnpkg.com/react-18.2.0.tgz"
+  resolved "https://registry.yarnpkg.com/react/-/react-18.2.0.tgz#abc"
   integrity sha512-abc
 """,
             )

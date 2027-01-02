@@ -21,12 +21,12 @@ from __future__ import annotations
 from collections.abc import Iterable
 from urllib.parse import urlparse
 
-import requests
-
 from lcc.cache import Cache
 from lcc.config import LCCConfig
 from lcc.models import Component, LicenseEvidence
+from lcc.resolution.assets import in_registry
 from lcc.resolution.base import Resolver
+from lcc.resolution.registries import get_json
 
 
 class GitHubResolver(Resolver):
@@ -49,7 +49,7 @@ class GitHubResolver(Resolver):
         return headers
 
     def resolve(self, component: Component) -> Iterable[LicenseEvidence]:
-        if getattr(self.config, "offline", False):
+        if getattr(self.config, "offline", False) or not in_registry(component):
             return []
         repository = self._extract_repository(component)
         if not repository:
@@ -59,8 +59,7 @@ class GitHubResolver(Resolver):
         data = self.cache.get(cache_key)
         if data is None:
             data = self._fetch_license(owner, repo)
-            if data is not None:
-                self.cache.set(cache_key, data)
+            self.cache.set(cache_key, data)
 
         if not data:
             return []
@@ -82,24 +81,9 @@ class GitHubResolver(Resolver):
             )
         ]
 
-    def _fetch_license(self, owner: str, repo: str) -> dict | None:
-        url = self.BASE_URL.format(owner=owner, repo=repo)
+    def _fetch_license(self, owner: str, repo: str) -> dict:
         timeout = float(self.config.timeouts.get("github", self.config.timeouts.get("default", 10.0)))
-        headers = self._build_headers()
-        try:
-            response = requests.get(url, headers=headers, timeout=timeout)
-        except requests.RequestException:
-            return None
-        if response.status_code == 404:
-            return {}
-        if response.status_code == 403 and response.headers.get("X-RateLimit-Remaining") == "0":
-            return {}
-        if response.status_code >= 400:
-            return {}
-        try:
-            return response.json()
-        except ValueError:
-            return {}
+        return get_json(self.BASE_URL.format(owner=owner, repo=repo), timeout, self._build_headers())
 
     def _extract_repository(self, component: Component) -> tuple[str, str] | None:
         candidates = []

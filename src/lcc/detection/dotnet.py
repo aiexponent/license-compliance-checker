@@ -18,27 +18,39 @@
 
 from __future__ import annotations
 
-import json
 import re
 import xml.etree.ElementTree as ET
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
 from lcc.detection.base import Detector
 from lcc.models import Component, ComponentType
 
-RequirementSpec = tuple[str, str | None, dict[str, object]]
+# Name, version and details.
+PackageSpec = tuple[str, str | None, dict[str, Any]]
+
+_PROJECT_FILES = ("*.csproj", "*.fsproj", "*.vbproj", "*.vcxproj", "*.sqlproj", "*.wixproj", "*.proj")
+# Shared settings, such as Directory.Build.props and Directory.Packages.props. Other tools use these endings too.
+_SHARED_FILES = ("*.props", "*.targets")
+# NuGet also reads packages.MyApp.config, for one project of a folder.
+_MANIFESTS = ("packages.config", "packages.*.config", *_PROJECT_FILES, *_SHARED_FILES, "*.nuspec", "project.json", "paket.dependencies")
+# Lists that LCC does not read yet.
+_UNREAD = ("packages.lock.json", "paket.lock")
+_REFERENCES = frozenset({"packagereference", "packageversion", "globalpackagereference", "packagedownload", "dotnetclitoolreference"})
+_DETAILS = ("PrivateAssets", "IncludeAssets", "ExcludeAssets")
+# Lines of paket.dependencies that name no package.
+_PAKET_SETTING = re.compile(r"(?:source|group|version|strategy|cache|storage|framework|external_lock)\b|[\w-]+\s?:", re.IGNORECASE)
 
 
 class DotNetDetector(Detector):
     """
-    Detects .NET packages from various NuGet manifests.
+    Detects .NET packages in every folder of a project.
 
     Supports:
-    - packages.config (legacy)
-    - .csproj (PackageReference)
-    - .fsproj (F# projects)
-    - .vbproj (VB.NET projects)
+    - .csproj, .fsproj, .vbproj and other MSBuild projects (PackageReference)
+    - .props and .targets files that projects share (also PackageVersion)
+    - packages.config (legacy) and .nuspec
     - project.json (legacy .NET Core)
     - paket.dependencies (Paket package manager)
     """
@@ -48,273 +60,94 @@ class DotNetDetector(Detector):
 
     def supports(self, project_root: Path) -> bool:
         """Check if project has .NET manifests."""
-        # Check for NuGet manifests
-        if (project_root / "packages.config").exists():
-            return True
-
-        # Check for project files
-        for pattern in ["*.csproj", "*.fsproj", "*.vbproj"]:
-            if list(project_root.glob(pattern)):
-                return True
-
-        # Check for .NET Core / Paket manifests
-        if (project_root / "project.json").exists():
-            return True
-
-        return bool((project_root / "paket.dependencies").exists())
+        return bool(self.find(project_root, *_MANIFESTS, *_UNREAD, ignore_case=True))
 
     def discover(self, project_root: Path) -> Sequence[Component]:
         """Discover .NET packages from NuGet manifests."""
-        specs: dict[str, Component] = {}
+        # MSBuild and NuGet do not care about upper and lower case, as in Packages.config.
+        manifests = self.find(project_root, *_MANIFESTS, ignore_case=True)
+        found = {path: list(self._read(path)) for path in manifests}
+        # Directory.Packages.props holds the versions for the projects below it.
+        central = {(path.parent, name.lower()): version for path, specs in found.items() for name, version, _ in specs if version and path.suffix.lower() == ".props"}
 
-        def register(name: str, version: str | None, source: str, metadata: dict[str, object] | None = None) -> None:
-            # Use name as key to merge different versions
-            if name not in specs:
-                normalized_version = version or "*"
-                specs[name] = Component(
-                    type=ComponentType.DOTNET,
-                    name=name,
-                    version=normalized_version,
-                    metadata={"sources": []},
+        components: dict[tuple[str, str], Component] = {}
+        for path, specs in found.items():
+            for name, version, metadata in specs:
+                version = version or next((central[key] for folder in path.parents if (key := (folder, name.lower())) in central), None) or "*"
+                # NuGet names are the same in upper and lower case.
+                component = components.setdefault(
+                    (name.lower(), version),
+                    Component(
+                        type=ComponentType.DOTNET,
+                        name=name,
+                        version=version,
+                        metadata={
+                            "sources": [],
+                            "project_root": str(project_root),
+                            # LCC reads no lock file of .NET, so every package is a direct one.
+                            "is_direct": True,
+                            "dependency_depth": 0,
+                            "parent_packages": [],
+                            "dependency_source": "manifest",
+                        },
+                    ),
                 )
-                specs[name].metadata["project_root"] = str(project_root)
+                source = path.relative_to(project_root).as_posix()
+                component.metadata["sources"].append({"source": source, "project_root": str(project_root), **metadata})
+        self.report_unread_files(project_root, *_UNREAD, read={path.parent for path, specs in found.items() if specs})
+        return list(components.values())
 
-            component = specs[name]
+    def _read(self, path: Path) -> Iterator[PackageSpec]:
+        if path.name.lower() == "project.json":
+            return self._project_json(path)
+        if path.name.lower() == "paket.dependencies":
+            return self._paket_dependencies(path)
+        if path.suffix.lower() in {".props", ".targets"} and "<Project" not in (self.read_text(path, errors="replace") or ""):
+            return iter(())
+        root = self.read_xml(path)
+        return iter(()) if root is None else _packages(root)
 
-            # Update version if we have a specific version and current is not
-            if version and version != "*" and component.version == "*":
-                component.version = version
+    def _project_json(self, path: Path) -> Iterator[PackageSpec]:
+        """The packages in "dependencies" and "tools", also those of one framework."""
+        data = self.read_json(path) or {}
+        frameworks = self.read_table(path, data, "frameworks").values()
+        for part in (data, *(item for item in frameworks if isinstance(item, dict))):
+            for key in ("dependencies", "tools"):
+                for name, spec in self.read_table(path, part, key).items():
+                    # Either "Name": "9.0.1", or a map with the version and a type.
+                    details = spec if isinstance(spec, dict) else {"version": spec}
+                    version = details.get("version")
+                    yield name, version if isinstance(version, str) else None, {"type": details["type"]} if details.get("type") else {}
 
-            component.metadata.setdefault("sources", [])
-            source_entry: dict[str, object] = {"source": source, "project_root": str(project_root)}
-            if metadata:
-                source_entry.update(metadata)
-            component.metadata["sources"].append(source_entry)
-
-        # Parse packages.config (legacy)
-        for requirement in self._parse_packages_config(project_root):
-            name, version, metadata = requirement
-            register(name, version, "packages.config", metadata)
-
-        # Parse .csproj files
-        for requirement in self._parse_project_files(project_root, "*.csproj"):
-            name, version, metadata = requirement
-            register(name, version, str(metadata.pop("source", ".csproj")), metadata)
-
-        # Parse .fsproj files
-        for requirement in self._parse_project_files(project_root, "*.fsproj"):
-            name, version, metadata = requirement
-            register(name, version, str(metadata.pop("source", ".fsproj")), metadata)
-
-        # Parse .vbproj files
-        for requirement in self._parse_project_files(project_root, "*.vbproj"):
-            name, version, metadata = requirement
-            register(name, version, str(metadata.pop("source", ".vbproj")), metadata)
-
-        # Parse project.json (legacy .NET Core)
-        for requirement in self._parse_project_json(project_root):
-            name, version, metadata = requirement
-            register(name, version, "project.json", metadata)
-
-        # Parse paket.dependencies
-        for requirement in self._parse_paket_dependencies(project_root):
-            name, version, metadata = requirement
-            register(name, version, "paket.dependencies", metadata)
-
-        # Assign dependency depth metadata — .NET has no lock file parsing, mark all as direct
-        for component in specs.values():
-            component.metadata["is_direct"] = True
-            component.metadata["dependency_depth"] = 0
-            component.metadata["parent_packages"] = []
-            component.metadata["dependency_source"] = "manifest"
-
-        return list(specs.values())
-
-    def _parse_packages_config(self, project_root: Path) -> Iterable[RequirementSpec]:
-        """
-        Parse packages.config (legacy NuGet format).
-
-        Example:
-        <?xml version="1.0" encoding="utf-8"?>
-        <packages>
-          <package id="Newtonsoft.Json" version="13.0.1" targetFramework="net472" />
-        </packages>
-        """
-        path = project_root / "packages.config"
-        if not path.exists():
-            return []
-
-        results: list[RequirementSpec] = []
-        try:
-            tree = ET.parse(path)
-            root = tree.getroot()
-
-            for package in root.findall("package"):
-                package_id = package.get("id")
-                version = package.get("version")
-                target_framework = package.get("targetFramework")
-
-                if not package_id:
-                    continue
-
-                metadata: dict[str, object] = {}
-                if target_framework:
-                    metadata["targetFramework"] = target_framework
-
-                results.append((package_id, version, metadata))
-
-        except Exception:
-            pass
-
-        return results
-
-    def _parse_project_files(self, project_root: Path, pattern: str) -> Iterable[RequirementSpec]:
-        """
-        Parse .csproj/.fsproj/.vbproj files for PackageReference.
-
-        Example:
-        <Project Sdk="Microsoft.NET.Sdk">
-          <ItemGroup>
-            <PackageReference Include="Newtonsoft.Json" Version="13.0.1" />
-            <PackageReference Include="Serilog" Version="2.10.0" PrivateAssets="all" />
-          </ItemGroup>
-        </Project>
-        """
-        results: list[RequirementSpec] = []
-
-        for project_file in project_root.glob(pattern):
-            try:
-                tree = ET.parse(project_file)
-                root = tree.getroot()
-
-                # Find all PackageReference elements (with or without namespace)
-                for item_group in root.findall(".//{*}ItemGroup"):
-                    for package_ref in item_group.findall("{*}PackageReference"):
-                        package_id = package_ref.get("Include")
-                        version = package_ref.get("Version")
-
-                        if not package_id:
-                            continue
-
-                        metadata: dict[str, object] = {"source": project_file.name}
-
-                        # Extract additional attributes
-                        private_assets = package_ref.get("PrivateAssets")
-                        if private_assets:
-                            metadata["privateAssets"] = private_assets
-
-                        include_assets = package_ref.get("IncludeAssets")
-                        if include_assets:
-                            metadata["includeAssets"] = include_assets
-
-                        exclude_assets = package_ref.get("ExcludeAssets")
-                        if exclude_assets:
-                            metadata["excludeAssets"] = exclude_assets
-
-                        results.append((package_id, version, metadata))
-
-            except Exception:
+    def _paket_dependencies(self, path: Path) -> Iterator[PackageSpec]:
+        """Lines such as ``nuget FSharp.Core >= 4.7.2``."""
+        for number, line in enumerate((self.read_text(path) or "").splitlines(), start=1):
+            words = line.split()
+            if not words or words[0].startswith(("#", "//")):
                 continue
+            if words[0].lower() in {"nuget", "clitool"} and len(words) > 1:
+                constraint = " ".join(words[2:])
+                yield words[1], constraint if re.fullmatch(r"[0-9.]+", constraint) else None, {"constraint": constraint} if constraint else {}
+            elif not _PAKET_SETTING.match(" ".join(words)):
+                # "github", "git", "gist" and "http" take code from another place.
+                self.report_line(path, number, line)
 
-        return results
 
-    def _parse_project_json(self, project_root: Path) -> Iterable[RequirementSpec]:
-        """
-        Parse project.json (legacy .NET Core format).
-
-        Example:
-        {
-          "dependencies": {
-            "Microsoft.NETCore.App": {
-              "version": "1.0.0",
-              "type": "platform"
-            },
-            "Newtonsoft.Json": "9.0.1"
-          }
-        }
-        """
-        path = project_root / "project.json"
-        if not path.exists():
-            return []
-
-        results: list[RequirementSpec] = []
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            dependencies = data.get("dependencies", {})
-
-            if not isinstance(dependencies, dict):
-                return []
-
-            for name, spec in dependencies.items():
-                metadata: dict[str, object] = {}
-                version = None
-
-                if isinstance(spec, str):
-                    # Simple version string: "Newtonsoft.Json": "9.0.1"
-                    version = spec
-                elif isinstance(spec, dict):
-                    # Object with version and type
-                    version = spec.get("version")
-                    dep_type = spec.get("type")
-                    if dep_type:
-                        metadata["type"] = dep_type
-
-                results.append((name, version, metadata))
-
-        except Exception:
-            pass
-
-        return results
-
-    def _parse_paket_dependencies(self, project_root: Path) -> Iterable[RequirementSpec]:
-        """
-        Parse paket.dependencies (Paket package manager).
-
-        Example:
-        source https://api.nuget.org/v3/index.json
-
-        nuget FSharp.Core >= 4.7.2
-        nuget Newtonsoft.Json ~> 13.0
-        nuget Serilog 2.10.0
-        """
-        path = project_root / "paket.dependencies"
-        if not path.exists():
-            return []
-
-        results: list[RequirementSpec] = []
-        try:
-            content = path.read_text(encoding="utf-8")
-        except Exception:
-            return []
-
-        for line in content.splitlines():
-            line = line.strip()
-
-            # Skip comments and empty lines
-            if not line or line.startswith("#") or line.startswith("//"):
-                continue
-
-            # Skip source declarations
-            if line.startswith("source ") or line.startswith("framework:") or line.startswith("group "):
-                continue
-
-            # Parse nuget lines: nuget PackageName [version_constraint]
-            nuget_match = re.match(r"nuget\s+([^\s]+)(?:\s+(.+))?$", line)
-            if nuget_match:
-                name = nuget_match.group(1)
-                constraint = nuget_match.group(2)
-
-                version = None
-                metadata: dict[str, object] = {}
-
-                if constraint:
-                    constraint = constraint.strip()
-                    metadata["constraint"] = constraint
-
-                    # Try to extract exact version (no operators)
-                    if re.match(r"^[0-9.]+$", constraint):
-                        version = constraint
-
-                results.append((name, version, metadata))
-
-        return results
+def _packages(root: ET.Element) -> Iterator[PackageSpec]:
+    """The packages in an MSBuild project, a packages.config or a .nuspec."""
+    for item in root.iter():
+        kind = str(item.tag).rpartition("}")[2].lower()
+        if kind in {"package", "dependency"} and item.get("id"):
+            framework = item.get("targetFramework")
+            yield str(item.get("id")), item.get("version"), {"targetFramework": framework} if framework else {}
+        elif kind in _REFERENCES:
+            metadata = {key[0].lower() + key[1:]: value for key in _DETAILS if (value := item.get(key))}
+            # The version can be an element of its own too.
+            version = next((value.strip() for key in ("VersionOverride", "Version") if (value := item.get(key) or item.findtext(f"{{*}}{key}"))), None)
+            # "Update" changes a package that another file names.
+            for name in (item.get("Include") or item.get("Update") or "").split(";"):
+                if name.strip():
+                    yield name.strip(), version or None, metadata
+        elif kind == "reference" and (place := (item.findtext("{*}HintPath") or "").strip()) and "packages" not in re.split(r"[\\/]", place.lower()):
+            # A .dll file from a folder of the project. Packages of NuGet are in "packages", and packages.config names them.
+            yield (item.get("Include") or place).split(",")[0].strip(), None, {"file": place}

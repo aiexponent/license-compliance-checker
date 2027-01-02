@@ -32,7 +32,7 @@ class GitHubResolverTests(unittest.TestCase):
             response.status_code = 200
             response.json.return_value = payload
 
-            with patch("lcc.resolution.github.requests.get", return_value=response) as mock_get:
+            with patch("requests.get", return_value=response) as mock_get:
                 evidences = list(resolver.resolve(component))
 
             self.assertEqual(len(evidences), 1)

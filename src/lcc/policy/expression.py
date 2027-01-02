@@ -107,10 +107,11 @@ _OPERATORS = frozenset({"and", "or", "with"})
 _COMPOUND_TEXT = re.compile(r"\b(?:and|or|with)\b|[(),;/&|]", re.IGNORECASE)
 _SEPARATOR = re.compile(r"\s*(?:[,;|&/]|\b(?:and|or)\b)\s*", re.IGNORECASE)
 # "MIT (GPL compatible)" and "compatible with GPL-3.0" do not say that the license is the GPL.
+# The lengths keep a long run of "-" fast.
 _COMPATIBLE = re.compile(
     r"""
-    (?:(?:gnu\s+)?(?:(?:affero|lesser)\s+)?general\s+public\s+licen[cs]e|(?<![\w.+-])[\w.+-]+)
-    (?:\s+v?\d[\d.]*\+?)? [\s-]+ compatible\b (?!\s+with)
+    (?:(?:gnu\s+)?(?:(?:affero|lesser)\s+)?general\s+public\s+licen[cs]e|(?<![\w.+-])[\w.+-]{1,200})
+    (?:\s+v?\d[\d.]*\+?)? [\s-]{1,50} compatible\b (?!\s+with)
     |\bcompatible\s+with\s+(?:the\s+)?(?:gnu\s+)?(?:(?:affero|lesser)\s+)?
     (?:general\s+public\s+licen[cs]e|[\w.+-]+)(?:\s+v?\d[\d.]*\+?)?
     """,
@@ -415,7 +416,7 @@ def licenses_in(text: str) -> list[tuple[int, int, str]]:
         found += [(match.start(), match.end(), name)] if name else []
     for match in re.finditer(r"[A-Za-z0-9.\-+:_]+", text):
         word = match[0].rstrip(".:")
-        if word in _SHORT_IDS or (re.search(r"[A-Za-z].*\d", word) and is_known_license(word)):
+        if word in _SHORT_IDS or (re.match(r"[^A-Za-z]*[A-Za-z].*\d", word) and is_known_license(word)):
             found.append((match.start(), match.end(), _plain_name(_fold(word))))
     # The longest find wins where two of them overlap.
     kept: list[tuple[int, int, str]] = []

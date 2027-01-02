@@ -15,13 +15,13 @@
 """
 Detector for standalone license files.
 """
-import fnmatch
 from collections.abc import Sequence
 from pathlib import Path
 
 from lcc.config import LCCConfig
 from lcc.detection.base import Detector
 from lcc.models import Component, ComponentType
+from lcc.utils.fs import LICENSE_FOLDER_TYPES, is_excluded, is_license_file, is_notice_file
 
 
 class LicenseFileDetector(Detector):
@@ -29,7 +29,7 @@ class LicenseFileDetector(Detector):
     Detects standalone license files (LICENSE, COPYING, etc.) as components.
     """
 
-    def __init__(self, config: LCCConfig = None) -> None:
+    def __init__(self, config: LCCConfig | None = None) -> None:
         super().__init__(name="license-file")
         self.config = config
 
@@ -38,83 +38,28 @@ class LicenseFileDetector(Detector):
         return project_root.exists()
 
     def discover(self, project_root: Path) -> Sequence[Component]:
-        components = []
-
-        # Helper to check exclusions
-        def _is_excluded(path: Path) -> bool:
-            if not self.config or not self.config.exclude_patterns:
-                return False
-            try:
-                rel = path.relative_to(project_root)
-            except ValueError:
-                return False
-            for pattern in self.config.exclude_patterns:
-                if rel.match(pattern):
-                    return True
-                # Check if any parent directory matches the pattern
-                for parent in rel.parents:
-                    if parent.match(pattern):
-                        return True
-                if fnmatch.fnmatch(str(rel), pattern):
-                    return True
-            return False
-
-        # If the root itself is a file, check if it's a license file
+        exclude = self.config.exclude_patterns if self.config else []
         if project_root.is_file():
-             # For testing purposes, we treat any single file input as a potential license file
-             # or if the name matches standard conventions
-            if self._is_license_file(project_root) and not _is_excluded(project_root):
-                components.append(self._create_component(project_root, project_root))
-            return components
+            is_match = is_license_file(project_root) and not is_excluded(project_root, project_root.parent, exclude)
+            return [self._create_component(project_root, project_root)] if is_match else []
 
-        # If directory, look for license files
-        for path in project_root.rglob("*"):
-            if path.is_file() and self._is_license_file(path):
-                if _is_excluded(path):
-                    continue
-                components.append(self._create_component(path, project_root))
-
-        return components
-
-    def _is_license_file(self, path: Path) -> bool:
-        """
-        Check if a file is likely a license file based on naming conventions.
-        Matches common patterns: LICENSE, LICENSE.txt, LICENSE.md, LICENSE-MIT,
-        COPYING, NOTICE, etc. but NOT source code files like licenses.py.
-        """
-        name = path.name.upper()
-        stem = path.stem.upper()
-        suffix = path.suffix.lower()
-
-        # Skip source code files (even if they have "license" in name)
-        if suffix in {".py", ".pyc", ".pyo", ".js", ".ts", ".jsx", ".tsx", ".go",
-                      ".rs", ".java", ".c", ".cpp", ".h", ".hpp", ".rb", ".cs",
-                      ".rego", ".json", ".yaml", ".yml", ".toml", ".xml"}:
-            return False
-
-        # Common license file names (exact match on stem or full name)
-        license_names = {
-            "LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE",
-            "LICENSE-MIT", "LICENSE-APACHE", "LICENSE-BSD", "MIT-LICENSE",
-            "APACHE-LICENSE", "BSD-LICENSE", "TEST_LICENSE"
-        }
-
-        if stem in license_names or name in license_names:
-            return True
-
-        # LICENSE.txt, LICENSE.md, COPYING.txt, etc.
-        return bool(suffix in {".txt", ".md", ""} and stem in license_names)
+        # Installed packages are not skipped. A license in node_modules is part of what the folder holds.
+        files = self.find_matching(project_root, lambda name: is_license_file(Path(name)), skip={".git"})
+        # A file such as LICENSES/MIT.txt is known by its folder.
+        others = self.find_matching(project_root, lambda name: Path(name).suffix.lower() in LICENSE_FOLDER_TYPES or name[-1:].isdigit(), skip={".git"})
+        files = sorted({*files, *filter(is_license_file, others)})
+        # A NOTICE file next to a license file holds credits, not a license.
+        licensed = {path.parent for path in files if not is_notice_file(path)}
+        files = [path for path in files if not is_notice_file(path) or path.parent not in licensed]
+        return [self._create_component(path, project_root) for path in files]
 
     def _create_component(self, path: Path, root: Path) -> Component:
-        try:
-            rel_path = path.relative_to(root)
-        except ValueError:
-            rel_path = Path(path.name)
-
+        # A license file can be the scan target itself.
+        folder = root if root != path else root.parent
         return Component(
             name=path.name,
             version="unknown",
             type=ComponentType.GENERIC,
-            path=rel_path,
-            metadata={"project_root": str(root)}
+            path=path.relative_to(folder),
+            metadata={"project_root": str(folder)},
         )

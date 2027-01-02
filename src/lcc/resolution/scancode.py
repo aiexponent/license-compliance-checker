@@ -27,6 +27,7 @@ from pathlib import Path
 from lcc.cache import Cache
 from lcc.config import LCCConfig
 from lcc.models import Component, LicenseEvidence
+from lcc.resolution.assets import license_files
 from lcc.resolution.base import Resolver
 
 
@@ -42,30 +43,19 @@ class ScanCodeResolver(Resolver):
         self.binary = binary
 
     def resolve(self, component: Component) -> Iterable[LicenseEvidence]:
-        target_path = self._locate_source_path(component)
-        if not target_path or not target_path.exists():
-            return []
-
-        cache_key = self._cache_key(target_path)
-        payload = self.cache.get(cache_key)
-        if payload is None:
-            payload = self._run_scancode(target_path)
-            if payload is not None:
-                self.cache.set(cache_key, payload)
-
-        if not payload:
-            return []
-
-        return self._extract_evidences(payload)
-
-    def _locate_source_path(self, component: Component) -> Path | None:
-        path_value = component.metadata.get("source_path")
-        if isinstance(path_value, str):
-            return Path(path_value)
-        for source in component.metadata.get("sources", []):
-            if isinstance(source, dict) and isinstance(source.get("path"), str):
-                return Path(source["path"])
-        return None
+        evidences: dict[str, LicenseEvidence] = {}
+        for path in license_files(component, self.config.exclude_patterns):
+            cache_key = self._cache_key(path)
+            payload = self.cache.get(cache_key)
+            if payload is None:
+                payload = self._run_scancode(path)
+                if payload is not None:
+                    self.cache.set(cache_key, payload)
+            for evidence in self._extract_evidences(payload or {}):
+                known = evidences.get(evidence.license_expression)
+                if known is None or evidence.confidence > known.confidence:
+                    evidences[evidence.license_expression] = evidence
+        return list(evidences.values())
 
     def _cache_key(self, path: Path) -> str:
         try:
